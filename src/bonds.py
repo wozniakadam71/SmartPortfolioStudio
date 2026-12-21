@@ -508,3 +508,192 @@ def get_upcoming_bond_events(
         return pd.DataFrame(columns=columns)
 
     return pd.DataFrame(events, columns=columns).sort_values(["Data", "Seria"]).reset_index(drop=True)
+
+
+def build_bond_ladder(
+    bonds_df: pd.DataFrame,
+    as_of_date: date | None = None,
+    forecast_cpi: float = DEFAULT_FORECAST_CPI,
+    forecast_nbp: float = DEFAULT_FORECAST_NBP,
+) -> pd.DataFrame:
+    """
+    Buduje drabinę zapadalności obligacji — przyszłe przepływy pieniężne netto
+    pogrupowane po roku kalendarzowym dla aktywnych serii.
+    """
+    columns = [
+        "Rok",
+        "Kapitał / Nominał (PLN)",
+        "Odsetki netto (PLN)",
+        "Łącznie netto (PLN)",
+        "Liczba serii",
+    ]
+    if bonds_df is None or bonds_df.empty:
+        return pd.DataFrame(columns=columns)
+
+    ref_today = _to_date(as_of_date) if as_of_date is not None else date.today()
+    yearly: dict[int, dict] = {}
+
+    def _ensure_year(yr: int) -> dict:
+        if yr not in yearly:
+            yearly[yr] = {"principal": 0.0, "interest_net": 0.0, "series": set()}
+        return yearly[yr]
+
+    for _, row in bonds_df.iterrows():
+        bond_dict = row.to_dict()
+        status = str(bond_dict.get("status") or "ACTIVE").upper()
+        if status != "ACTIVE":
+            continue
+
+        b_type = str(bond_dict.get("bond_type") or "").upper()
+        spec = BOND_SPECS.get(b_type)
+        if not spec:
+            continue
+
+        series_id = str(bond_dict.get("series") or b_type)
+        maturity_dt = _to_date(bond_dict["maturity_date"])
+        nominal = float(bond_dict["units"]) * FACE_VALUE
+        schedule = build_bond_schedule(
+            bond_dict,
+            as_of_date=ref_today,
+            forecast_cpi=forecast_cpi,
+            forecast_nbp=forecast_nbp,
+        )
+
+        if spec["compounding"]:
+            if maturity_dt > ref_today:
+                total_gross_int = sum(float(p["gross_interest"]) for p in schedule)
+                bucket = _ensure_year(maturity_dt.year)
+                bucket["principal"] += nominal
+                bucket["interest_net"] += total_gross_int * (1.0 - BELKA_TAX_RATE)
+                bucket["series"].add(series_id)
+        else:
+            for p in schedule:
+                end_dt = p["end_date"]
+                if end_dt > ref_today:
+                    bucket = _ensure_year(end_dt.year)
+                    bucket["interest_net"] += float(p["net_interest"])
+                    bucket["series"].add(series_id)
+            if maturity_dt > ref_today:
+                bucket = _ensure_year(maturity_dt.year)
+                bucket["principal"] += nominal
+                bucket["series"].add(series_id)
+
+    if not yearly:
+        return pd.DataFrame(columns=columns)
+
+    rows = []
+    for yr in sorted(yearly.keys()):
+        data = yearly[yr]
+        total_net = data["principal"] + data["interest_net"]
+        rows.append(
+            {
+                "Rok": int(yr),
+                "Kapitał / Nominał (PLN)": float(data["principal"]),
+                "Odsetki netto (PLN)": float(data["interest_net"]),
+                "Łącznie netto (PLN)": float(total_net),
+                "Liczba serii": int(len(data["series"])),
+            }
+        )
+    return pd.DataFrame(rows, columns=columns)
+
+
+def compare_bond_early_switch(
+    bond: dict,
+    new_rate_pct: float,
+    new_margin_pct: float | None = None,
+    new_bond_type: str | None = None,
+    as_of_date: date | None = None,
+    forecast_cpi: float = DEFAULT_FORECAST_CPI,
+    forecast_nbp: float = DEFAULT_FORECAST_NBP,
+) -> dict:
+    """
+    Porównuje opłacalność wcześniejszego wykupu obecnej serii i zakupu nowej
+    na wspólną datę końcową (termin wykupu starej serii).
+    """
+    ref_today = _to_date(as_of_date) if as_of_date is not None else date.today()
+    old_maturity_dt = _to_date(bond["maturity_date"])
+    target_type = str(new_bond_type or bond["bond_type"]).upper()
+    if target_type not in BOND_SPECS:
+        target_type = str(bond["bond_type"]).upper()
+    spec = BOND_SPECS[target_type]
+
+    ev_today = evaluate_bond(
+        bond,
+        as_of_date=ref_today,
+        forecast_cpi=forecast_cpi,
+        forecast_nbp=forecast_nbp,
+    )
+    days_remaining = (old_maturity_dt - ref_today).days
+    reinvest_capital = float(ev_today["net_redemption_value"])
+    early_exit_cost_pln = float(ev_today["early_fee_pln"])
+    early_exit_tax_pln = float(ev_today["tax_pln"])
+
+    if old_maturity_dt <= ref_today:
+        return {
+            "hold_future_net": reinvest_capital,
+            "switch_final_net": reinvest_capital,
+            "diff_pln": 0.0,
+            "is_profitable": False,
+            "reinvest_capital": reinvest_capital,
+            "early_exit_cost_pln": early_exit_cost_pln,
+            "early_exit_tax_pln": early_exit_tax_pln,
+            "days_remaining": max(0, days_remaining),
+            "target_type": target_type,
+            "note": "Ta seria osiągnęła już termin wykupu — nie trzeba jej zrywać.",
+        }
+
+    ev_mat = evaluate_bond(
+        bond,
+        as_of_date=old_maturity_dt,
+        forecast_cpi=forecast_cpi,
+        forecast_nbp=forecast_nbp,
+    )
+    # Odejmujemy odsetki już wypłacone przed dniem dzisiejszym (są wspólne dla obu scenariuszy)
+    hold_future_net = float(ev_mat["total_net_value"] - ev_today["paid_interest_net"])
+
+    new_maturity_dt = calculate_maturity_date(ref_today, target_type)
+    new_margin = float(spec["default_margin"] if new_margin_pct is None else new_margin_pct)
+    new_bond = {
+        "series": f"NOWA_{target_type}",
+        "bond_type": target_type,
+        "units": reinvest_capital / FACE_VALUE,
+        "purchase_date": ref_today.isoformat(),
+        "maturity_date": new_maturity_dt.isoformat(),
+        "first_rate": float(new_rate_pct),
+        "margin": new_margin,
+        "early_redemption_fee": float(spec["default_early_fee"]),
+    }
+
+    ev_switch = evaluate_bond(
+        new_bond,
+        as_of_date=old_maturity_dt,
+        forecast_cpi=forecast_cpi,
+        forecast_nbp=forecast_nbp,
+    )
+    switch_final_net = float(ev_switch["total_net_value"])
+    diff_pln = switch_final_net - hold_future_net
+
+    note_parts = []
+    if new_maturity_dt < old_maturity_dt:
+        note_parts.append(
+            f"Nowa seria ({target_type}) zapada wcześniej ({new_maturity_dt.strftime('%d.%m.%Y')}) "
+            f"niż obecna ({old_maturity_dt.strftime('%d.%m.%Y')}) — kalkulator zatrzymuje naliczanie odsetek na dniu wykupu nowej serii."
+        )
+    elif new_maturity_dt > old_maturity_dt:
+        note_parts.append(
+            f"W dacie wykupu obecnej serii ({old_maturity_dt.strftime('%d.%m.%Y')}) nowa seria ({target_type}) "
+            "uwzględnia koszt wcześniejszego wykupu, aby zachować uczciwe porównanie."
+        )
+
+    return {
+        "hold_future_net": hold_future_net,
+        "switch_final_net": switch_final_net,
+        "diff_pln": float(diff_pln),
+        "is_profitable": bool(diff_pln > 0.01),
+        "reinvest_capital": reinvest_capital,
+        "early_exit_cost_pln": early_exit_cost_pln,
+        "early_exit_tax_pln": early_exit_tax_pln,
+        "days_remaining": int(days_remaining),
+        "target_type": target_type,
+        "note": " ".join(note_parts),
+    }

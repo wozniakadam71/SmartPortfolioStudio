@@ -1,3 +1,4 @@
+import html
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -15,6 +16,9 @@ from src.ui import (
     ASSET_COLOR_MAP,
     apply_app_theme,
     apply_column_style,
+    compute_goal_progress,
+    is_privacy_mode,
+    mask_value,
     render_page_header,
     style_plotly_chart,
     style_tx_type,
@@ -53,15 +57,19 @@ events_df = get_upcoming_bond_events(
 # --- 1. PULS RYNKU ---
 st.markdown("#### 🌍 Puls Rynku (Na żywo)")
 
-cols = st.columns(max(len(indices), 1))
-for item, col in zip(indices, cols):
-    with col:
-        with st.container(border=True):
-            st.metric(
-                label=item["name"],
-                value=f"{item['price']:,.2f}",
-                delta=f"{item['change']:+.2f}%",
-            )
+for row_start in range(0, len(indices), 3):
+    row_items = indices[row_start : row_start + 3]
+    cols = st.columns(3)
+    for item, col in zip(row_items, cols):
+        with col:
+            with st.container(border=True):
+                is_fx = str(item.get("ticker", "")).endswith("=X")
+                val_str = f"{item['price']:.4f} zł" if is_fx else f"{item['price']:,.2f}"
+                st.metric(
+                    label=item["name"],
+                    value=val_str,
+                    delta=f"{item['change']:+.2f}%",
+                )
 
 # --- 2. PODSUMOWANIE PORTFELA ---
 st.markdown("---")
@@ -83,19 +91,23 @@ else:
     unique_assets = int(valued_df["ticker"].nunique())
     unique_cats = int(valued_df["Kategoria"].nunique())
 
+    priv = is_privacy_mode()
+    if priv:
+        st.info("🙈 Tryb prywatności aktywny — kwoty w PLN są ukryte (procenty i wagi pozostają widoczne).")
+
     k1, k2, k3, k4 = st.columns(4)
     with k1:
         with st.container(border=True):
             st.metric(
                 "Wartość portfela (brutto)",
-                f"{total_gross:,.0f} zł",
-                delta=f"{total_profit:+,.0f} zł ({total_pct:+.2f}%)",
+                mask_value(f"{total_gross:,.0f} zł", priv),
+                delta=f"{total_pct:+.2f}%" if priv else f"{total_profit:+,.0f} zł ({total_pct:+.2f}%)",
             )
     with k2:
         with st.container(border=True):
             st.metric(
                 "Wartość netto (z obligacjami na rękę)",
-                f"{total_net:,.0f} zł",
+                mask_value(f"{total_net:,.0f} zł", priv),
                 help="Dla obligacji uwzględnia opłatę za wcześniejszy wykup i 19% podatku Belki.",
             )
     with k3:
@@ -124,6 +136,46 @@ else:
                     delta_color="off",
                 )
 
+    # --- 2B. PASEK CELU FINANSOWEGO ---
+    goal_name = db.get_setting("portfolio_goal_name", "Cel majątkowy") or "Cel majątkowy"
+    goal_target_raw = db.get_setting("portfolio_goal_pln", "100000")
+    try:
+        goal_target = float(str(goal_target_raw).replace(",", ".").strip())
+    except (ValueError, TypeError):
+        goal_target = 0.0
+
+    if goal_target > 0:
+        gp = compute_goal_progress(total_gross, goal_target)
+        safe_goal_name = html.escape(str(goal_name))
+        if priv:
+            stats_txt = f"•••• zł / •••• zł &nbsp;·&nbsp; <strong>{gp['pct']:.1f}%</strong>"
+            status_txt = "Kwota ukryta (tryb prywatności)"
+        else:
+            stats_txt = f"{total_gross:,.0f} zł / {goal_target:,.0f} zł &nbsp;·&nbsp; <strong>{gp['pct']:.1f}%</strong>"
+            if gp["reached"]:
+                status_txt = f"🎉 Cel osiągnięty! Nadwyżka: <strong>+{gp['excess_pln']:,.0f} zł</strong>"
+            else:
+                status_txt = f"Brakuje: <strong>{gp['remaining_pln']:,.0f} zł</strong>"
+        with st.container(border=True):
+            st.markdown(
+                f"""
+                <div class="sps-goal-header">
+                    <p class="sps-goal-title">🎯 {safe_goal_name}</p>
+                    <div class="sps-goal-stats">
+                        {stats_txt}
+                    </div>
+                </div>
+                <div class="sps-goal-track">
+                    <div class="sps-goal-fill" style="width: {gp['clamped_pct']:.2f}%;"></div>
+                </div>
+                <div class="sps-goal-foot">
+                    <span>{status_txt}</span>
+                    <span>Edycja celu: <em>Portfel → Koszyki i Ustawienia</em></span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
     # --- 3. WYKRES ALOKACJI + KALENDARZ + OSTATNIE OPERACJE ---
     col_chart, col_side = st.columns([1, 1.3])
 
@@ -139,12 +191,17 @@ else:
                 color="Kategoria",
                 color_discrete_map=ASSET_COLOR_MAP,
             )
+            donut_center_html = (
+                "<b>Ukryte</b><br><span style='font-size:11px;color:#94A3B8'>Prywatność</span>"
+                if priv
+                else f"<b>{total_gross:,.0f} zł</b><br><span style='font-size:11px;color:#94A3B8'>Brutto</span>"
+            )
             fig_alloc.update_layout(
                 margin=dict(l=10, r=10, t=10, b=10),
                 legend=dict(orientation="h", yanchor="top", y=-0.06, xanchor="center", x=0.5),
                 annotations=[
                     dict(
-                        text=f"<b>{total_gross:,.0f} zł</b><br><span style='font-size:11px;color:#94A3B8'>Brutto</span>",
+                        text=donut_center_html,
                         x=0.5,
                         y=0.5,
                         font=dict(size=15, color="#F8FAFC"),
@@ -168,11 +225,15 @@ else:
             else:
                 top_ev = events_df.head(5)[["Data", "Za ile dni", "Seria", "Zdarzenie", "Kwota netto (PLN)"]].copy()
                 top_ev["Data"] = top_ev["Data"].apply(lambda d: d.strftime("%d.%m.%Y"))
-                st.dataframe(
-                    top_ev.style.format({"Kwota netto (PLN)": "{:,.2f} zł"}),
-                    use_container_width=True,
-                    hide_index=True,
-                )
+                if priv:
+                    top_ev["Kwota netto (PLN)"] = "••••"
+                    st.dataframe(top_ev, use_container_width=True, hide_index=True)
+                else:
+                    st.dataframe(
+                        top_ev.style.format({"Kwota netto (PLN)": "{:,.2f} zł"}),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
         with st.container(border=True):
             st.markdown("##### 📜 Ostatnie 5 operacji")

@@ -4,6 +4,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.data import StockData, get_portfolio_snapshot, render_sidebar_profile
+from src.simulators import calculate_fire_metrics
 from src.ui import apply_app_theme, render_page_header, style_plotly_chart
 
 st.set_page_config(page_title="Prognozy i Symulacje", layout="wide", page_icon="🔮")
@@ -64,7 +65,7 @@ with tab1:
             key="sim_int",
         )
 
-    col_input5, col_input6 = st.columns([1, 2])
+    col_input5, col_input6, col_input7, col_input8 = st.columns([1, 1.2, 1, 1.1])
     with col_input5:
         inflation_rate = st.number_input(
             "Średnia inflacja roczna (%)",
@@ -75,42 +76,57 @@ with tab1:
             key="sim_inf",
         )
     with col_input6:
+        monthly_expense_today = st.number_input(
+            "Wydatki mies. FIRE (dzisiejsze PLN, 0 = wyłącz)",
+            min_value=0.0,
+            value=5000.0,
+            step=500.0,
+            format="%.0f",
+            key="sim_fire_exp",
+        )
+    with col_input7:
+        swr_pct = st.number_input(
+            "Reguła wypłat FIRE (%)",
+            min_value=2.0,
+            max_value=7.0,
+            value=4.0,
+            step=0.25,
+            format="%.2f",
+            key="sim_fire_swr",
+        )
+    with col_input8:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         apply_belka = st.checkbox(
-            "Uwzględnij podatek Belki (19% od zysku na końcu inwestycji)",
+            "Podatek Belki (19%)",
             value=True,
             key="sim_belka",
         )
 
-    # --- MATEMATYKA ---
-    months = int(years) * 12
-    monthly_rate = (interest_rate / 100.0) / 12.0
-    future_gross, future_net, real_values, invested_cash, dates = [], [], [], [], []
-    current_val, total_invested = float(initial_balance), float(initial_balance)
+    # --- MATEMATYKA (Rentier + FIRE) ---
+    fire = calculate_fire_metrics(
+        initial_balance=float(initial_balance),
+        monthly_contribution=float(monthly_contribution),
+        annual_return_pct=float(interest_rate),
+        annual_inflation_pct=float(inflation_rate),
+        years=int(years),
+        monthly_expense_today=float(monthly_expense_today),
+        swr_pct=float(swr_pct),
+        apply_belka=bool(apply_belka),
+    )
     start_date = pd.Timestamp.now()
-
-    for m in range(months + 1):
-        gain = max(0.0, current_val - total_invested)
-        tax = gain * 0.19 if apply_belka else 0.0
-        net_val = current_val - tax
-        inflation_factor = (1.0 + inflation_rate / 100.0) ** (m / 12.0)
-        real_val = net_val / inflation_factor
-
-        future_gross.append(current_val)
-        future_net.append(net_val)
-        real_values.append(real_val)
-        invested_cash.append(total_invested)
-        dates.append(start_date + pd.DateOffset(months=m))
-        current_val = current_val * (1.0 + monthly_rate) + monthly_contribution
-        total_invested += monthly_contribution
+    dates = [start_date + pd.DateOffset(months=m) for m in fire["months_idx"]]
+    future_gross = fire["future_gross"]
+    future_net = fire["future_net"]
+    real_values = fire["real_values"]
+    invested_cash = fire["invested_cash"]
 
     # --- KPI W KAFELKACH ---
-    final_gross = future_gross[-1]
-    final_net = future_net[-1]
-    final_real = real_values[-1]
-    final_invested = invested_cash[-1]
-    pure_profit_net = final_net - final_invested
-    total_tax = final_gross - final_net
+    final_gross = fire["final_gross"]
+    final_net = fire["final_net"]
+    final_real = fire["final_real"]
+    final_invested = fire["final_invested"]
+    pure_profit_net = fire["pure_profit_net"]
+    total_tax = fire["total_tax"]
 
     st.markdown("### 📊 Wyniki Symulacji")
     c1, c2, c3, c4 = st.columns(4)
@@ -133,6 +149,43 @@ with tab1:
 
     if apply_belka:
         st.caption(f"ℹ️ Szacowany podatek Belki (19%) na końcu okresu: **{total_tax:,.0f} PLN**.")
+
+    if monthly_expense_today > 0:
+        st.markdown("#### 🔥 Wolność Finansowa (FIRE)")
+        fc1, fc2, fc3 = st.columns(3)
+        with fc1:
+            with st.container(border=True):
+                st.metric(
+                    "Liczba FIRE (dzisiejsze PLN)",
+                    f"{fire['fire_target_real']:,.0f} PLN",
+                    delta=f"Reguła {swr_pct:.2f}% / rok",
+                    delta_color="off",
+                )
+        with fc2:
+            with st.container(border=True):
+                if fire["fire_years_needed"] is not None:
+                    yrs_needed = fire["fire_years_needed"]
+                    fire_year = (start_date + pd.DateOffset(months=int(fire["fire_month_index"]))).year
+                    fire_val = f"{yrs_needed:.1f} lat ({fire_year})"
+                    fire_delta = (
+                        "W Twoim horyzoncie!"
+                        if fire["fire_reached_within_horizon"]
+                        else f"Poza horyzontem {int(years)} lat"
+                    )
+                    fire_d_col = "normal" if fire["fire_reached_within_horizon"] else "off"
+                else:
+                    fire_val = "> 50 lat"
+                    fire_delta = "Zwiększ wpłatę lub zysk"
+                    fire_d_col = "off"
+                st.metric("Czas do osiągnięcia FIRE", fire_val, delta=fire_delta, delta_color=fire_d_col)
+        with fc3:
+            with st.container(border=True):
+                st.metric(
+                    f"Pasywny dochód za {int(years)} lat (dziś)",
+                    f"{fire['final_passive_monthly_real']:,.0f} PLN / mies.",
+                    delta=f"{fire['fire_progress_at_horizon_pct']:.1f}% celu FIRE",
+                    delta_color="off",
+                )
 
     # --- WYKRES ---
     with st.container(border=True):
@@ -166,6 +219,30 @@ with tab1:
                 line=dict(color="#F43F5E", width=2, dash="dash"),
             )
         )
+        if monthly_expense_today > 0 and fire["fire_target_real"] > 0:
+            fig.add_hline(
+                y=fire["fire_target_real"],
+                line_dash="dot",
+                line_color="#F5C542",
+                line_width=2,
+                annotation_text=f"Cel FIRE (realny): {fire['fire_target_real']:,.0f} PLN",
+                annotation_position="top left",
+                annotation_font_color="#F5C542",
+            )
+            if fire["fire_reached_within_horizon"] and fire["fire_month_index"] is not None:
+                fire_dt = start_date + pd.DateOffset(months=int(fire["fire_month_index"]))
+                fire_y = float(real_values[int(fire["fire_month_index"])])
+                fig.add_trace(
+                    go.Scatter(
+                        x=[fire_dt],
+                        y=[fire_y],
+                        mode="markers+text",
+                        name="🔥 FIRE osiągnięte",
+                        text=["🔥 FIRE!"],
+                        textposition="top center",
+                        marker=dict(color="#10B981", size=12, symbol="star", line=dict(color="#F8FAFC", width=1)),
+                    )
+                )
         fig.update_layout(
             xaxis_title="Rok",
             yaxis_title="PLN",

@@ -6,8 +6,11 @@ import plotly.graph_objects as go
 from src.ui import (
     ASSET_COLOR_MAP,
     CHART_COLORS,
+    CURRENCY_COLOR_MAP,
     THEME,
     apply_column_style,
+    compute_goal_progress,
+    mask_value,
     style_plotly_chart,
     style_signed_pnl,
     style_tx_type,
@@ -81,6 +84,37 @@ class TestUIHelpers(unittest.TestCase):
         self.assertEqual(fig.layout.height, 580)
         self.assertFalse(fig.layout.xaxis.showgrid)
         self.assertFalse(fig.layout.yaxis.showgrid)
+
+    def test_currency_color_map_and_goal_progress(self):
+        self.assertIn("PLN", CURRENCY_COLOR_MAP)
+        self.assertIn("USD", CURRENCY_COLOR_MAP)
+        self.assertTrue(all(v.startswith("#") for v in CURRENCY_COLOR_MAP.values()))
+
+        below = compute_goal_progress(40000.0, 100000.0)
+        self.assertAlmostEqual(below["pct"], 40.0, places=2)
+        self.assertAlmostEqual(below["clamped_pct"], 40.0, places=2)
+        self.assertAlmostEqual(below["remaining_pln"], 60000.0, places=2)
+        self.assertFalse(below["reached"])
+
+        exact = compute_goal_progress(100000.0, 100000.0)
+        self.assertAlmostEqual(exact["pct"], 100.0, places=2)
+        self.assertTrue(exact["reached"])
+        self.assertAlmostEqual(exact["remaining_pln"], 0.0, places=2)
+
+        above = compute_goal_progress(125000.0, 100000.0)
+        self.assertAlmostEqual(above["pct"], 125.0, places=2)
+        self.assertAlmostEqual(above["clamped_pct"], 100.0, places=2)
+        self.assertAlmostEqual(above["excess_pln"], 25000.0, places=2)
+        self.assertTrue(above["reached"])
+
+        zero = compute_goal_progress(5000.0, 0.0)
+        self.assertEqual(zero["pct"], 0.0)
+        self.assertFalse(zero["reached"])
+
+    def test_mask_value(self):
+        self.assertEqual(mask_value("123 456 zł", False), "123 456 zł")
+        self.assertEqual(mask_value("123 456 zł", True), "•••• zł")
+        self.assertEqual(mask_value("10 szt.", True, "••••"), "••••")
 
 
 if __name__ == "__main__":

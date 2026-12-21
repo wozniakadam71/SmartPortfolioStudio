@@ -11,6 +11,8 @@ from src.bonds import (
     BELKA_TAX_RATE,
     BOND_SPECS,
     add_months,
+    build_bond_ladder,
+    compare_bond_early_switch,
     evaluate_bond,
     get_upcoming_bond_events,
     parse_legacy_bond_ticker,
@@ -195,6 +197,85 @@ class TestBondValuationEngine(unittest.TestCase):
         self.assertTrue(events["Data"].is_monotonic_increasing)
         self.assertIn("Wykup obligacji", events["Zdarzenie"].tolist())
         self.assertIn("Wypłata odsetek", events["Zdarzenie"].tolist())
+
+    def test_build_bond_ladder_edo_and_coi(self):
+        bonds_df = pd.DataFrame(
+            [
+                {
+                    "series": "EDO0136",
+                    "bond_type": "EDO",
+                    "units": 10,
+                    "purchase_date": "2026-01-01",
+                    "maturity_date": "2036-01-01",
+                    "first_rate": 6.0,
+                    "margin": 2.0,
+                    "early_redemption_fee": 3.0,
+                    "status": "ACTIVE",
+                },
+                {
+                    "series": "COI0130",
+                    "bond_type": "COI",
+                    "units": 10,
+                    "purchase_date": "2026-01-01",
+                    "maturity_date": "2030-01-01",
+                    "first_rate": 6.0,
+                    "margin": 1.5,
+                    "early_redemption_fee": 2.0,
+                    "status": "ACTIVE",
+                },
+                {
+                    "series": "OLD2025",
+                    "bond_type": "TOS",
+                    "units": 5,
+                    "purchase_date": "2022-01-01",
+                    "maturity_date": "2025-01-01",
+                    "first_rate": 6.0,
+                    "margin": 0.0,
+                    "early_redemption_fee": 1.0,
+                    "status": "MATURED",
+                },
+            ]
+        )
+        ladder = build_bond_ladder(bonds_df, as_of_date=date(2026, 2, 1), forecast_cpi=3.5)
+        self.assertFalse(ladder.empty)
+        self.assertTrue(ladder["Rok"].is_monotonic_increasing)
+        # Aktywny kapitał: EDO (1000 w 2036) + COI (1000 w 2030) = 2000 (MATURED pominięte)
+        self.assertAlmostEqual(float(ladder["Kapitał / Nominał (PLN)"].sum()), 2000.0, places=2)
+        y2030 = ladder[ladder["Rok"] == 2030].iloc[0]
+        self.assertAlmostEqual(float(y2030["Kapitał / Nominał (PLN)"]), 1000.0, places=2)
+        self.assertGreater(float(y2030["Odsetki netto (PLN)"]), 0.0)
+        y2036 = ladder[ladder["Rok"] == 2036].iloc[0]
+        self.assertAlmostEqual(float(y2036["Kapitał / Nominał (PLN)"]), 1000.0, places=2)
+        self.assertGreater(float(y2036["Odsetki netto (PLN)"]), 0.0)
+
+    def test_compare_bond_early_switch(self):
+        old_tos = {
+            "series": "TOS0129",
+            "bond_type": "TOS",
+            "units": 100,
+            "purchase_date": "2026-01-01",
+            "maturity_date": "2029-01-01",
+            "first_rate": 4.0,
+            "margin": 0.0,
+            "early_redemption_fee": 1.0,
+        }
+        res_worse = compare_bond_early_switch(
+            old_tos,
+            new_rate_pct=4.0,
+            new_bond_type="TOS",
+            as_of_date=date(2026, 6, 1),
+        )
+        self.assertFalse(res_worse["is_profitable"])
+        self.assertLess(res_worse["diff_pln"], 0.0)
+
+        res_better = compare_bond_early_switch(
+            old_tos,
+            new_rate_pct=9.0,
+            new_bond_type="TOS",
+            as_of_date=date(2026, 6, 1),
+        )
+        self.assertTrue(res_better["is_profitable"])
+        self.assertGreater(res_better["diff_pln"], 0.0)
 
 
 class TestBondDatabaseMigrationAndCRUD(unittest.TestCase):

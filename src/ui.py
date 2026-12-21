@@ -31,6 +31,14 @@ ASSET_COLOR_MAP = {
     "🪙 Krypto": "#F59E0B",
 }
 
+CURRENCY_COLOR_MAP = {
+    "PLN": "#10B981",
+    "USD": "#3B82F6",
+    "EUR": "#D4AF37",
+    "GBP": "#A78BFA",
+    "CHF": "#06B6D4",
+}
+
 CHART_COLORS = [
     "#3B82F6",
     "#10B981",
@@ -354,6 +362,62 @@ hr {
     color: #94A3B8;
     line-height: 1.25;
 }
+
+/* Pasek celu finansowego na Dashboardzie */
+.sps-goal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.sps-goal-title {
+    font-size: 0.98rem;
+    font-weight: 600;
+    color: #F8FAFC;
+    margin: 0;
+}
+
+.sps-goal-stats {
+    font-size: 0.88rem;
+    color: #CBD5E1;
+    font-variant-numeric: tabular-nums;
+}
+
+.sps-goal-stats strong {
+    color: #F5C542;
+}
+
+.sps-goal-track {
+    width: 100%;
+    height: 12px;
+    background: #0B0F17;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.sps-goal-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #B8860B 0%, #D4AF37 55%, #F5C542 100%);
+    border-radius: 999px;
+    box-shadow: 0 0 12px rgba(212, 175, 55, 0.35);
+    transition: width 0.35s ease;
+}
+
+.sps-goal-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+    font-size: 0.8rem;
+    color: #94A3B8;
+    font-variant-numeric: tabular-nums;
+}
 </style>
 """
 
@@ -495,3 +559,38 @@ def apply_column_style(styler, func: Callable, subset):
     if hasattr(styler, "map"):
         return styler.map(func, subset=subset)
     return styler.applymap(func, subset=subset)
+
+
+def compute_goal_progress(current_pln: float, target_pln: float) -> dict:
+    """Wylicza statystyki postępu realizacji celu finansowego."""
+    cur = float(current_pln or 0.0)
+    tgt = float(target_pln or 0.0)
+    if tgt <= 0:
+        return {
+            "pct": 0.0,
+            "clamped_pct": 0.0,
+            "remaining_pln": 0.0,
+            "excess_pln": 0.0,
+            "reached": False,
+        }
+    pct = (cur / tgt) * 100.0
+    clamped = max(0.0, min(100.0, pct))
+    return {
+        "pct": pct,
+        "clamped_pct": clamped,
+        "remaining_pln": max(0.0, tgt - cur),
+        "excess_pln": max(0.0, cur - tgt),
+        "reached": bool(cur >= tgt),
+    }
+
+
+def mask_value(text: str, hidden: bool, placeholder: str = "•••• zł") -> str:
+    """Maskuje kwotę tekstową, gdy włączony jest tryb prywatności."""
+    return placeholder if hidden else str(text)
+
+
+def is_privacy_mode() -> bool:
+    """Zwraca True, gdy użytkownik włączył tryb prywatności w panelu bocznym."""
+    import streamlit as st
+
+    return bool(st.session_state.get("_privacy_mode", False))

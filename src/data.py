@@ -628,8 +628,28 @@ def get_market_indices_snapshot() -> list[dict]:
             if last is not None and prev is not None and prev != 0:
                 price = float(last)
                 change = ((price - float(prev)) / float(prev)) * 100.0
+            else:
+                hist = yf.Ticker(ticker).history(period="5d")
+                if hist is not None and not hist.empty and "Close" in hist.columns:
+                    closes = hist["Close"].dropna()
+                    if len(closes) >= 2 and float(closes.iloc[-2]) != 0:
+                        price = float(closes.iloc[-1])
+                        change = ((price - float(closes.iloc[-2])) / float(closes.iloc[-2])) * 100.0
+                    elif len(closes) == 1:
+                        price = float(closes.iloc[-1])
         except Exception as exc:
             logger.warning("Błąd pobierania indeksu %s (%s): %s", name, ticker, exc)
+            try:
+                hist = yf.Ticker(ticker).history(period="5d")
+                if hist is not None and not hist.empty and "Close" in hist.columns:
+                    closes = hist["Close"].dropna()
+                    if len(closes) >= 2 and float(closes.iloc[-2]) != 0:
+                        price = float(closes.iloc[-1])
+                        change = ((price - float(closes.iloc[-2])) / float(closes.iloc[-2])) * 100.0
+                    elif len(closes) == 1:
+                        price = float(closes.iloc[-1])
+            except Exception:
+                pass
         results.append({"name": name, "ticker": ticker, "price": price, "change": change})
     return results
 
@@ -748,9 +768,14 @@ def render_sidebar_profile():
         db = PortfolioDB()
         user_name = db.get_setting("user_name", DEFAULT_USER_NAME) or DEFAULT_USER_NAME
         user_role = db.get_setting("user_role", DEFAULT_USER_ROLE) or DEFAULT_USER_ROLE
+        privacy_enabled = db.get_setting("privacy_mode", "0") == "1"
     except Exception:
+        db = None
         user_name = DEFAULT_USER_NAME
         user_role = DEFAULT_USER_ROLE
+        privacy_enabled = False
+
+    st.session_state["_privacy_mode"] = privacy_enabled
 
     safe_name = html.escape(str(user_name))
     safe_role = html.escape(str(user_role))
@@ -781,10 +806,33 @@ def render_sidebar_profile():
             st.metric("Twój Majątek", "Błąd", snap_error)
         elif snapshot is not None:
             total_value, profit = snapshot
-            st.metric(
-                label="Twój Majątek (PLN)",
-                value=f"{total_value:,.0f} zł",
-                delta=f"{profit:+,.0f} zł (Całkowity)",
-            )
+            if privacy_enabled:
+                st.metric(
+                    label="Twój Majątek (PLN)",
+                    value="•••• zł",
+                    delta="Tryb prywatności",
+                    delta_color="off",
+                )
+            else:
+                st.metric(
+                    label="Twój Majątek (PLN)",
+                    value=f"{total_value:,.0f} zł",
+                    delta=f"{profit:+,.0f} zł (Całkowity)",
+                )
+
+    new_priv = st.sidebar.toggle(
+        "🙈 Tryb prywatności",
+        value=privacy_enabled,
+        key="privacy_mode_toggle",
+        help="Ukrywa kwoty w PLN na ekranie, zostawiając procenty i wagi.",
+    )
+    if new_priv != privacy_enabled:
+        st.session_state["_privacy_mode"] = new_priv
+        if db is not None:
+            try:
+                db.set_setting("privacy_mode", "1" if new_priv else "0")
+            except Exception:
+                pass
+        st.rerun()
 
     st.sidebar.markdown("---")

@@ -23,6 +23,8 @@ from src.taxes import (
 from src.ui import (
     apply_app_theme,
     apply_column_style,
+    is_privacy_mode,
+    mask_value,
     render_page_header,
     style_plotly_chart,
     style_signed_pnl,
@@ -153,6 +155,9 @@ tab_journal, tab_dividends, tab_pit = st.tabs(
 # ZAKŁADKA 1: DZIENNIK OPERACJI
 # ==========================================
 with tab_journal:
+    priv_hist = is_privacy_mode()
+    if priv_hist:
+        st.info("🙈 Tryb prywatności aktywny — główne kwoty w PLN są ukryte.")
     st.markdown("### 📊 Podsumowanie Operacji")
     total_buys_pln = float(
         journal_df.loc[journal_df["Typ"].isin(["BUY", "OBLIGACJE"]), "Wartość (PLN)"].sum()
@@ -168,13 +173,13 @@ with tab_journal:
             st.metric("Liczba operacji", len(journal_df))
     with k2:
         with st.container(border=True):
-            st.metric("Łączne zakupy", f"{total_buys_pln:,.0f} PLN")
+            st.metric("Łączne zakupy", mask_value(f"{total_buys_pln:,.0f} PLN", priv_hist, "•••• PLN"))
     with k3:
         with st.container(border=True):
-            st.metric("Wpływy ze sprzedaży", f"{total_sells_pln:,.0f} PLN")
+            st.metric("Wpływy ze sprzedaży", mask_value(f"{total_sells_pln:,.0f} PLN", priv_hist, "•••• PLN"))
     with k4:
         with st.container(border=True):
-            st.metric("Dywidendy netto", f"{total_divs_net_pln:,.2f} PLN")
+            st.metric("Dywidendy netto", mask_value(f"{total_divs_net_pln:,.2f} PLN", priv_hist, "•••• PLN"))
 
     buys_only = journal_df[journal_df["Typ"].isin(["BUY", "OBLIGACJE"])].copy()
     if not buys_only.empty:
@@ -309,16 +314,20 @@ with tab_dividends:
     dk1, dk2, dk3, dk4 = st.columns(4)
     with dk1:
         with st.container(border=True):
-            st.metric("Dywidendy brutto", f"{d_gross:,.2f} zł")
+            st.metric("Dywidendy brutto", mask_value(f"{d_gross:,.2f} zł", priv_hist))
     with dk2:
         with st.container(border=True):
-            st.metric("Podatek u źródła (WHT)", f"{d_wht:,.2f} zł")
+            st.metric("Podatek u źródła (WHT)", mask_value(f"{d_wht:,.2f} zł", priv_hist))
     with dk3:
         with st.container(border=True):
-            st.metric("Dopłata Belki PL", f"{d_tax_pl:,.2f} zł")
+            st.metric("Dopłata Belki PL", mask_value(f"{d_tax_pl:,.2f} zł", priv_hist))
     with dk4:
         with st.container(border=True):
-            st.metric("Pasywny dochód netto", f"{d_net + bonds_paid_net:,.2f} zł", help=f"Dywidendy netto: {d_net:,.2f} zł + wypłacone odsetki z obligacji netto: {bonds_paid_net:,.2f} zł")
+            st.metric(
+                "Pasywny dochód netto",
+                mask_value(f"{d_net + bonds_paid_net:,.2f} zł", priv_hist),
+                help=f"Dywidendy netto: {d_net:,.2f} zł + wypłacone odsetki z obligacji netto: {bonds_paid_net:,.2f} zł" if not priv_hist else None,
+            )
 
     if divs_df.empty:
         st.info("Nie zarejestrowałeś jeszcze żadnych dywidend. Dodasz je w `💼 Portfel` → **💰 Dywidenda**.")
@@ -460,19 +469,23 @@ with tab_pit:
     t1, t2, t3, t4 = st.columns(4)
     with t1:
         with st.container(border=True):
-            st.metric("Przychód ze sprzedaży", f"{pit['sales_revenue_pln']:,.2f} zł")
+            st.metric("Przychód ze sprzedaży", mask_value(f"{pit['sales_revenue_pln']:,.2f} zł", priv_hist))
     with t2:
         with st.container(border=True):
-            st.metric("Koszty (FIFO + prowizje)", f"{pit['sales_cost_pln']:,.2f} zł")
+            st.metric("Koszty (FIFO + prowizje)", mask_value(f"{pit['sales_cost_pln']:,.2f} zł", priv_hist))
     with t3:
         with st.container(border=True):
-            st.metric("Dochód / Strata ze sprzedaży", f"{pit['sales_profit_pln']:+,.2f} zł")
+            st.metric("Dochód / Strata ze sprzedaży", mask_value(f"{pit['sales_profit_pln']:+,.2f} zł", priv_hist))
     with t4:
         with st.container(border=True):
             st.metric(
                 "Szac. podatek do zapłaty (PL)",
-                f"{pit['total_tax_due_pl_pln']:,.2f} zł",
-                help=f"Giełda (19%): {pit['capital_gains_tax_pln']:,.2f} zł + dopłata od dywidend: {pit['dividends_tax_due_pl_pln']:,.2f} zł",
+                mask_value(f"{pit['total_tax_due_pl_pln']:,.2f} zł", priv_hist),
+                help=(
+                    f"Giełda (19%): {pit['capital_gains_tax_pln']:,.2f} zł + dopłata od dywidend: {pit['dividends_tax_due_pl_pln']:,.2f} zł"
+                    if not priv_hist
+                    else None
+                ),
             )
 
     if pit["exempt_sales_gain_pln"] != 0 or pit["exempt_dividends_net_pln"] > 0:

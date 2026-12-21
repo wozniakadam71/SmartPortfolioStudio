@@ -71,12 +71,14 @@ FALLBACK_FX_TO_PLN = {
     "CHF": 4.5,
 }
 
-# Główne indeksy rynkowe (używane w 0_Start.py)
+# Główne indeksy rynkowe i waluty (używane w 0_Start.py)
 MARKET_INDICES = {
     "🇺🇸 S&P 500": "ES=F",
     "🇩🇪 DAX": "^GDAXI",
     "₿ Bitcoin": "BTC-USD",
     "🥇 Złoto": "GC=F",
+    "💵 USD/PLN": "USDPLN=X",
+    "💶 EUR/PLN": "EURPLN=X",
 }
 
 PORTFOLIO_BENCHMARKS = {

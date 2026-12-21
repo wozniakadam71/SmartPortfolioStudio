@@ -10,7 +10,9 @@ import yfinance as yf
 
 from src.bonds import (
     BOND_SPECS,
+    build_bond_ladder,
     calculate_maturity_date,
+    compare_bond_early_switch,
     evaluate_bond,
     get_upcoming_bond_events,
     suggest_bond_series,
@@ -33,7 +35,7 @@ from src.data import (
     render_sidebar_profile,
 )
 from src.database import PortfolioDB
-from src.performance import build_equity_curve
+from src.performance import build_equity_curve, build_monthly_returns_table
 from src.taxes import ACCOUNT_OPTIONS
 from src.xtb_importer import (
     filter_duplicate_xtb_rows,
@@ -43,8 +45,11 @@ from src.xtb_importer import (
 from src.ui import (
     ASSET_COLOR_MAP,
     CHART_COLORS,
+    CURRENCY_COLOR_MAP,
     apply_app_theme,
     apply_column_style,
+    is_privacy_mode,
+    mask_value,
     render_page_header,
     style_plotly_chart,
     style_signed_pnl,
@@ -605,15 +610,26 @@ with tab_overview:
         df_grouped["Nazwa"] = df_grouped["ticker"].apply(_pretty_grouped_name)
 
         # --- KPI & KAFELKI ---
+        priv_port = is_privacy_mode()
+        if priv_port:
+            st.info("🙈 Tryb prywatności aktywny — kwoty majątku w PLN są ukryte (procenty i wagi pozostają widoczne).")
+
         st.markdown("### 📊 Podsumowanie Twojego Majątku")
         k1, k2, k3 = st.columns(3)
         with k1:
             with st.container(border=True):
-                st.metric("Wartość Portfela", f"{df_grouped['Wartość (PLN)'].sum():,.2f} PLN")
+                st.metric(
+                    "Wartość Portfela",
+                    mask_value(f"{df_grouped['Wartość (PLN)'].sum():,.2f} PLN", priv_port, "•••• PLN"),
+                )
         with k2:
             with st.container(border=True):
                 calkowity_zysk = df_grouped["Zysk (PLN)"].sum()
-                st.metric("Całkowity Zysk", f"{calkowity_zysk:+,.2f} PLN", delta_color="normal")
+                st.metric(
+                    "Całkowity Zysk",
+                    mask_value(f"{calkowity_zysk:+,.2f} PLN", priv_port, "•••• PLN"),
+                    delta_color="normal",
+                )
         with k3:
             with st.container(border=True):
                 ilosc_pozycji = len(df_grouped)
@@ -644,7 +660,7 @@ with tab_overview:
             with ctrl_m:
                 chart_mode = st.radio(
                     "Widok wykresu:",
-                    ["Wartość (PLN)", "Zwrot TWR (%)"],
+                    ["Wartość (PLN)", "Zwrot TWR (%)", "Drawdown (%)"],
                     horizontal=True,
                     key="curve_mode",
                 )
@@ -836,6 +852,33 @@ with tab_overview:
                                 )
                             )
                         y_title = "Wartość w PLN"
+                    elif chart_mode == "Drawdown (%)":
+                        s_dd = hist_view["Drawdown (%)"].dropna()
+                        if not s_dd.empty:
+                            fig_hist.add_trace(
+                                go.Scatter(
+                                    x=s_dd.index,
+                                    y=s_dd.values,
+                                    mode="lines",
+                                    name="Twój Portfel (Drawdown %)",
+                                    fill="tozeroy",
+                                    fillcolor="rgba(244, 63, 94, 0.22)",
+                                    line=dict(color="#F43F5E", width=2.4),
+                                )
+                            )
+                        if bench_ticker and "Benchmark Drawdown (%)" in hist_view.columns and hist_view["Benchmark Drawdown (%)"].notna().any():
+                            sb_dd = hist_view["Benchmark Drawdown (%)"].dropna()
+                            if not sb_dd.empty:
+                                fig_hist.add_trace(
+                                    go.Scatter(
+                                        x=sb_dd.index,
+                                        y=sb_dd.values,
+                                        mode="lines",
+                                        name=f"{bench_label} (Drawdown %)",
+                                        line=dict(color="#3B82F6", width=2, dash="dash"),
+                                    )
+                                )
+                        y_title = "Obsunięcie od szczytu (%)"
                     else:
                         port_w = (1.0 + (hist_view["TWR (%)"] / 100.0)).dropna()
                         if not port_w.empty:
@@ -879,6 +922,20 @@ with tab_overview:
                         theme=None,
                         key=chart_key,
                     )
+
+                    with st.expander("📆 Miesięczna tabela stóp zwrotu (TWR %)", expanded=False):
+                        monthly_df = build_monthly_returns_table(perf["history_df"])
+                        if monthly_df.empty:
+                            st.info("Za mało danych do wyliczenia miesięcznej tabeli stóp zwrotu.")
+                        else:
+                            month_cols = [c for c in monthly_df.columns if c != "Rok"]
+                            fmt_map = {c: "{:+.2f}%" for c in month_cols}
+                            m_styled = apply_column_style(
+                                monthly_df.style,
+                                style_signed_pnl,
+                                subset=month_cols,
+                            ).format(fmt_map, na_rep="—")
+                            st.dataframe(m_styled, use_container_width=True, hide_index=True)
                 else:
                     st.info("Brak danych dla wybranego zakresu czasowego.")
 
@@ -919,6 +976,74 @@ with tab_overview:
                 style_plotly_chart(fig2, height=340, is_pie=True)
                 st.plotly_chart(fig2, use_container_width=True, theme=None, key="wykres_alokacja")
 
+        # --- MAPA PORTFELA (TREEMAP) + EKSPOZYCJA WALUTOWA ---
+        col_tree, col_fx = st.columns([1.65, 1])
+        with col_tree:
+            with st.container(border=True):
+                st.subheader("🗺️ Mapa Portfela (Treemap)")
+                df_tree = df_grouped[df_grouped["Wartość (PLN)"] > 0].copy()
+                if df_tree.empty:
+                    st.info("Brak aktywów do wyświetlenia na mapie.")
+                else:
+                    q95 = float(df_tree["Zysk (%)"].abs().quantile(0.95)) if not df_tree["Zysk (%)"].isna().all() else 15.0
+                    max_abs = max(15.0, q95)
+                    fig_tree = px.treemap(
+                        df_tree,
+                        path=[px.Constant("Portfel"), "Kategoria", "Nazwa"],
+                        values="Wartość (PLN)",
+                        color="Zysk (%)",
+                        color_continuous_scale=["#F43F5E", "#1E293B", "#10B981"],
+                        color_continuous_midpoint=0.0,
+                        range_color=[-max_abs, max_abs],
+                    )
+                    fig_tree.update_traces(
+                        texttemplate="<b>%{label}</b><br>%{value:,.0f} zł<br>%{color:+.1f}%",
+                        hovertemplate="<b>%{label}</b><br>Wartość: %{value:,.2f} zł<br>Wynik: %{color:+.2f}%<extra></extra>",
+                        marker=dict(line=dict(color="#0B0F17", width=2)),
+                    )
+                    fig_tree.update_layout(margin=dict(l=6, r=6, t=10, b=6))
+                    style_plotly_chart(fig_tree, height=370, is_heatmap=True)
+                    st.plotly_chart(fig_tree, use_container_width=True, theme=None, key="wykres_treemap")
+
+        with col_fx:
+            with st.container(border=True):
+                st.subheader("💱 Ekspozycja Walutowa")
+                fx_df = (
+                    df.groupby("Waluta")["Wartość (PLN)"]
+                    .sum()
+                    .reset_index()
+                    .sort_values("Wartość (PLN)", ascending=True)
+                )
+                total_fx = float(fx_df["Wartość (PLN)"].sum())
+                if total_fx <= 0:
+                    st.info("Brak danych o walutach.")
+                else:
+                    fx_df["Udział (%)"] = (fx_df["Wartość (PLN)"] / total_fx) * 100.0
+                    fx_colors = [CURRENCY_COLOR_MAP.get(str(w).upper(), "#64748B") for w in fx_df["Waluta"]]
+                    fig_fx = go.Figure(
+                        go.Bar(
+                            x=fx_df["Wartość (PLN)"],
+                            y=fx_df["Waluta"],
+                            orientation="h",
+                            marker=dict(color=fx_colors, line=dict(color="#0B0F17", width=1)),
+                            text=[
+                                f"{pct:.1f}% ({val:,.0f} zł)"
+                                for pct, val in zip(fx_df["Udział (%)"], fx_df["Wartość (PLN)"])
+                            ],
+                            textposition="auto",
+                            textfont=dict(color="#F8FAFC"),
+                            hovertemplate="<b>%{y}</b><br>Wartość: %{x:,.2f} zł<extra></extra>",
+                        )
+                    )
+                    fig_fx.update_layout(
+                        margin=dict(l=10, r=20, t=10, b=10),
+                        xaxis_title="Wartość (PLN)",
+                        yaxis_title="",
+                    )
+                    style_plotly_chart(fig_fx, height=340)
+                    st.plotly_chart(fig_fx, use_container_width=True, theme=None, key="wykres_waluty")
+                    st.caption("ℹ️ Wskazuje walutę notowania aktywa (dla ETF-ów zagranicznych na LSE/Xetra: USD lub EUR).")
+
         # --- DOLNA SEKCJA (RANKING + TABELA) ---
         st.markdown("---")
         col_left, col_right = st.columns([1, 2])
@@ -930,30 +1055,38 @@ with tab_overview:
                     best = df_grouped.sort_values(by="Zysk (%)", ascending=False).iloc[0]
                     worst = df_grouped.sort_values(by="Zysk (%)", ascending=True).iloc[0]
                     st.markdown("##### 🔥 Najlepszy wynik")
-                    st.metric(best["Nazwa"], f"{best['Wartość (PLN)']:,.2f} zł", f"{best['Zysk (%)']:+.2f}%")
+                    st.metric(best["Nazwa"], mask_value(f"{best['Wartość (PLN)']:,.2f} zł", priv_port), f"{best['Zysk (%)']:+.2f}%")
                     st.markdown("---")
                     st.markdown("##### 🧊 Najsłabsze ogniwo")
-                    st.metric(worst["Nazwa"], f"{worst['Wartość (PLN)']:,.2f} zł", f"{worst['Zysk (%)']:+.2f}%")
+                    st.metric(worst["Nazwa"], mask_value(f"{worst['Wartość (PLN)']:,.2f} zł", priv_port), f"{worst['Zysk (%)']:+.2f}%")
                 else:
                     st.info("Dodaj więcej aktywów, aby zobaczyć ranking.")
 
         with col_right:
             st.subheader("📋 Szczegóły Portfela")
             with st.container(border=True):
-                display_df = df_grouped[
-                    ["Nazwa", "Kategoria", "Wartość (PLN)", "Zysk (PLN)", "Zysk (%)"]
-                ].copy()
-                styled_df = apply_column_style(
-                    display_df.style,
-                    style_signed_pnl,
-                    subset=["Zysk (PLN)", "Zysk (%)"],
-                ).format(
-                    {
-                        "Wartość (PLN)": "{:,.2f} zł",
-                        "Zysk (PLN)": "{:+,.2f} zł",
-                        "Zysk (%)": "{:+.2f}%",
-                    }
-                )
+                if priv_port:
+                    display_df = df_grouped[["Nazwa", "Kategoria", "Zysk (%)"]].copy()
+                    styled_df = apply_column_style(
+                        display_df.style,
+                        style_signed_pnl,
+                        subset=["Zysk (%)"],
+                    ).format({"Zysk (%)": "{:+.2f}%"})
+                else:
+                    display_df = df_grouped[
+                        ["Nazwa", "Kategoria", "Wartość (PLN)", "Zysk (PLN)", "Zysk (%)"]
+                    ].copy()
+                    styled_df = apply_column_style(
+                        display_df.style,
+                        style_signed_pnl,
+                        subset=["Zysk (PLN)", "Zysk (%)"],
+                    ).format(
+                        {
+                            "Wartość (PLN)": "{:,.2f} zł",
+                            "Zysk (PLN)": "{:+,.2f} zł",
+                            "Zysk (%)": "{:+.2f}%",
+                        }
+                    )
                 st.dataframe(styled_df, use_container_width=True, hide_index=True)
 
         # --- PANEL ZARZĄDZANIA (WSZYSTKIE OPERACJE RYNKOWE: BUY/SELL/DIVIDEND) ---
@@ -1146,28 +1279,35 @@ with tab_bonds:
             )
 
         # --- KPI OBLIGACJI ---
+        priv_bonds = is_privacy_mode()
         b_k1, b_k2, b_k3, b_k4 = st.columns(4)
         with b_k1:
             with st.container(border=True):
-                st.metric("Nominał (aktywne)", f"{total_nominal:,.2f} zł")
+                st.metric("Nominał (aktywne)", mask_value(f"{total_nominal:,.2f} zł", priv_bonds))
         with b_k2:
             with st.container(border=True):
                 gross_delta = total_gross - total_nominal
-                st.metric("Wartość brutto", f"{total_gross:,.2f} zł", delta=f"{gross_delta:+,.2f} zł")
+                gross_pct_b = (gross_delta / total_nominal * 100.0) if total_nominal > 0 else 0.0
+                st.metric(
+                    "Wartość brutto",
+                    mask_value(f"{total_gross:,.2f} zł", priv_bonds),
+                    delta=f"{gross_pct_b:+.2f}%" if priv_bonds else f"{gross_delta:+,.2f} zł",
+                )
         with b_k3:
             with st.container(border=True):
                 net_delta = total_net - total_nominal
+                net_pct_b = (net_delta / total_nominal * 100.0) if total_nominal > 0 else 0.0
                 st.metric(
                     "Na rękę dziś (netto)",
-                    f"{total_net:,.2f} zł",
-                    delta=f"{net_delta:+,.2f} zł",
+                    mask_value(f"{total_net:,.2f} zł", priv_bonds),
+                    delta=f"{net_pct_b:+.2f}%" if priv_bonds else f"{net_delta:+,.2f} zł",
                     help="Uwzględnia opłatę za wcześniejszy wykup (bez naruszania nominału), podatek Belki 19% oraz wypłacone już odsetki netto.",
                 )
         with b_k4:
             with st.container(border=True):
                 st.metric(
                     "Wypłacone odsetki netto",
-                    f"{total_paid_net:,.2f} zł",
+                    mask_value(f"{total_paid_net:,.2f} zł", priv_bonds),
                     help="Suma odsetek już wypłaconych na konto z obligacji COI, ROR i DOR (po podatku Belki 19%).",
                 )
 
@@ -1188,6 +1328,47 @@ with tab_bonds:
             use_container_width=True,
             hide_index=True,
         )
+
+        # --- DRABINA ZAPADALNOŚCI OBLIGACJI ---
+        ladder_df = build_bond_ladder(
+            active_bonds_only,
+            forecast_cpi=new_cpi,
+            forecast_nbp=new_nbp,
+        )
+        with st.container(border=True):
+            st.subheader("📊 Drabina Zapadalności (Przepływy Netto wg Roku)")
+            if ladder_df.empty:
+                st.info("Brak przyszłych przepływów z aktywnych serii obligacji.")
+            else:
+                fig_ladder = go.Figure()
+                years_labels = ladder_df["Rok"].astype(str)
+                fig_ladder.add_trace(
+                    go.Bar(
+                        x=years_labels,
+                        y=ladder_df["Kapitał / Nominał (PLN)"],
+                        name="Kapitał / Nominał (PLN)",
+                        marker=dict(color="#3B82F6", line=dict(color="#0B0F17", width=1)),
+                        hovertemplate="Rok %{x}<br>Kapitał: %{y:,.2f} zł<extra></extra>",
+                    )
+                )
+                fig_ladder.add_trace(
+                    go.Bar(
+                        x=years_labels,
+                        y=ladder_df["Odsetki netto (PLN)"],
+                        name="Odsetki netto (PLN)",
+                        marker=dict(color="#10B981", line=dict(color="#0B0F17", width=1)),
+                        hovertemplate="Rok %{x}<br>Odsetki netto: %{y:,.2f} zł<extra></extra>",
+                    )
+                )
+                fig_ladder.update_layout(
+                    barmode="stack",
+                    margin=dict(l=20, r=20, t=20, b=20),
+                    xaxis_title="Rok",
+                    yaxis_title="PLN netto",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                )
+                style_plotly_chart(fig_ladder, height=320, hovermode="x unified")
+                st.plotly_chart(fig_ladder, use_container_width=True, theme=None, key="bond_ladder_chart")
 
         # --- KALENDARZ ZDARZEŃ ---
         st.markdown("---")
@@ -1269,6 +1450,77 @@ with tab_bonds:
                 use_container_width=True,
                 hide_index=True,
             )
+
+        # --- KALKULATOR OPŁACALNOŚCI ZAMIANY SERII ---
+        with st.expander("🔄 Kalkulator: Czy opłaca się zamienić tę serię na nową?", expanded=False):
+            spec_keys = list(BOND_SPECS.keys())
+            default_sw_idx = (
+                spec_keys.index(chosen_bond["bond_type"])
+                if chosen_bond["bond_type"] in spec_keys
+                else 0
+            )
+            sw_c1, sw_c2, sw_c3 = st.columns(3)
+            with sw_c1:
+                sw_type = st.selectbox(
+                    "Typ nowej serii:",
+                    options=spec_keys,
+                    index=default_sw_idx,
+                    key=f"sw_type_{chosen_bond_id}",
+                )
+            sw_spec = BOND_SPECS[sw_type]
+            with sw_c2:
+                sw_rate = st.number_input(
+                    "Nowe oprocentowanie 1. okresu (%):",
+                    min_value=0.0,
+                    max_value=25.0,
+                    value=float(sw_spec["default_first_rate"]),
+                    step=0.05,
+                    format="%.2f",
+                    key=f"sw_rate_{chosen_bond_id}_{sw_type}",
+                )
+            with sw_c3:
+                sw_margin = st.number_input(
+                    "Nowa marża (%):",
+                    min_value=0.0,
+                    max_value=10.0,
+                    value=float(sw_spec["default_margin"]),
+                    step=0.05,
+                    format="%.2f",
+                    key=f"sw_margin_{chosen_bond_id}_{sw_type}",
+                )
+
+            sw = compare_bond_early_switch(
+                chosen_bond,
+                new_rate_pct=sw_rate,
+                new_margin_pct=sw_margin,
+                new_bond_type=sw_type,
+                forecast_cpi=new_cpi,
+                forecast_nbp=new_nbp,
+            )
+
+            sm1, sm2, sm3 = st.columns(3)
+            with sm1:
+                with st.container(border=True):
+                    st.metric("Zostawić do wykupu", f"{sw['hold_future_net']:,.2f} zł")
+            with sm2:
+                with st.container(border=True):
+                    st.metric("Zamienić dziś (ta sama data)", f"{sw['switch_final_net']:,.2f} zł")
+            with sm3:
+                with st.container(border=True):
+                    st.metric("Różnica netto", f"{sw['diff_pln']:+,.2f} zł")
+
+            if sw["is_profitable"]:
+                st.success(f"✅ Zamiana na nową serię **{sw['target_type']}** jest szacunkowo opłacalna o **{sw['diff_pln']:,.2f} zł netto**.")
+            else:
+                st.warning(f"⚠️ Na ten moment lepiej zostawić serię **{chosen_bond['series']}** (zamiana daje **{sw['diff_pln']:+,.2f} zł netto**).")
+
+            caption_parts = [
+                f"Kapitał do reinwestycji dziś: **{sw['reinvest_capital']:,.2f} zł** "
+                f"(opłata za zerwanie: {sw['early_exit_cost_pln']:,.2f} zł, Belka dziś: {sw['early_exit_tax_pln']:,.2f} zł)."
+            ]
+            if sw["note"]:
+                caption_parts.append(sw["note"])
+            st.caption(" ".join(caption_parts))
 
         # --- EDYCJA / WYKUP / USUWANIE SERII ---
         st.markdown("---")
@@ -1439,6 +1691,33 @@ with tab_settings:
             db.set_setting("user_name", new_user_name.strip() or DEFAULT_USER_NAME)
             db.set_setting("user_role", new_user_role.strip() or DEFAULT_USER_ROLE)
             st.toast("Profil zaktualizowany!", icon="✅")
+            st.rerun()
+
+    st.markdown("---")
+    st.markdown("#### 🎯 Cel Finansowy (Dashboard)")
+    with st.container(border=True):
+        cur_goal_name = db.get_setting("portfolio_goal_name", "Cel majątkowy") or "Cel majątkowy"
+        cur_goal_raw = db.get_setting("portfolio_goal_pln", "100000")
+        try:
+            cur_goal_val = float(str(cur_goal_raw).replace(",", ".").strip())
+        except (ValueError, TypeError):
+            cur_goal_val = 100000.0
+        gc1, gc2 = st.columns(2)
+        with gc1:
+            new_goal_name = st.text_input("Nazwa celu:", value=cur_goal_name, key="goal_name_input")
+        with gc2:
+            new_goal_val = st.number_input(
+                "Kwota docelowa (PLN, 0 = ukryj pasek):",
+                min_value=0.0,
+                value=max(0.0, cur_goal_val),
+                step=5000.0,
+                format="%.0f",
+                key="goal_val_input",
+            )
+        if st.button("💾 Zapisz cel", key="goal_save"):
+            db.set_setting("portfolio_goal_name", new_goal_name.strip() or "Cel majątkowy")
+            db.set_setting("portfolio_goal_pln", f"{float(new_goal_val):.2f}")
+            st.toast("Cel finansowy zapisany!", icon="🎯")
             st.rerun()
 
 # --- EXPORT I KOPIA BAZY ---

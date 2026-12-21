@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
@@ -14,10 +15,13 @@ from src.data import (
 )
 from src.database import PortfolioDB
 from src.rebalancer import calculate_dca_rebalancing
+from src.simulators import STRESS_TEST_PRESETS, run_portfolio_stress_test
 from src.ui import (
     CHART_COLORS,
     apply_app_theme,
     apply_column_style,
+    is_privacy_mode,
+    mask_value,
     render_page_header,
     style_plotly_chart,
     style_signed_pnl,
@@ -96,8 +100,8 @@ tickers = tuple(
 )
 
 # --- TWORZENIE ZAKŁADEK ---
-tab1, tab2, tab3 = st.tabs(
-    ["🔗 Mapa Korelacji", "🧠 Optymalizator (Markowitz)", "⚖️ Rebalancing (DCA)"]
+tab1, tab2, tab3, tab4 = st.tabs(
+    ["🔗 Mapa Korelacji", "🧠 Optymalizator (Markowitz)", "⚖️ Rebalancing (DCA)", "⚡ Stress-Test"]
 )
 
 # ==========================================
@@ -442,3 +446,172 @@ with tab3:
         key=f"rebal_bar_{rebal_scope}",
         theme=None,
     )
+
+# ==========================================
+# ZAKŁADKA 4: STRESS-TEST PORTFELA
+# ==========================================
+with tab4:
+    st.markdown("#### ⚡ Stress-Test Portfela — „Co jeśli przyjdzie krach?”")
+    st.caption(
+        "Symuluje natychmiastowy wpływ wybranego scenariusza rynkowego i walutowego "
+        "na Twój aktualny portfel w PLN (szok FX dotyczy wyłącznie pozycji w walutach obcych)."
+    )
+
+    priv_st = is_privacy_mode()
+    if priv_st:
+        st.info("🙈 Tryb prywatności aktywny — kwoty PLN są ukryte, procentowe zmiany pozostają widoczne.")
+
+    with st.container(border=True):
+        preset_name = st.selectbox(
+            "Wybierz scenariusz:",
+            options=list(STRESS_TEST_PRESETS.keys()),
+            index=0,
+            key="stress_preset_select",
+        )
+        defaults = STRESS_TEST_PRESETS[preset_name]
+        sc1, sc2, sc3, sc4, sc5 = st.columns(5)
+        with sc1:
+            eq_shock = st.slider(
+                "Akcje / ETF (%)",
+                min_value=-70,
+                max_value=40,
+                value=int(defaults["equity_pct"]),
+                step=1,
+                key=f"st_{preset_name}_eq",
+            )
+        with sc2:
+            bond_shock = st.slider(
+                "Obligacje (%)",
+                min_value=-30,
+                max_value=20,
+                value=int(defaults["bonds_pct"]),
+                step=1,
+                key=f"st_{preset_name}_bond",
+            )
+        with sc3:
+            gold_shock = st.slider(
+                "Złoto / Surowce (%)",
+                min_value=-40,
+                max_value=40,
+                value=int(defaults["gold_pct"]),
+                step=1,
+                key=f"st_{preset_name}_gold",
+            )
+        with sc4:
+            crypto_shock = st.slider(
+                "Krypto (%)",
+                min_value=-90,
+                max_value=80,
+                value=int(defaults["crypto_pct"]),
+                step=1,
+                key=f"st_{preset_name}_crypto",
+            )
+        with sc5:
+            fx_shock = st.slider(
+                "Waluty obce vs PLN (%)",
+                min_value=-30,
+                max_value=30,
+                value=int(defaults["fx_pct"]),
+                step=1,
+                key=f"st_{preset_name}_fx",
+                help="Ujemna wartość oznacza umocnienie złotego (spadek kursów USD/EUR w PLN).",
+            )
+
+    st_res = run_portfolio_stress_test(
+        df_portfolio,
+        {
+            "equity_pct": eq_shock,
+            "bonds_pct": bond_shock,
+            "gold_pct": gold_shock,
+            "crypto_pct": crypto_shock,
+            "fx_pct": fx_shock,
+        },
+    )
+
+    sk1, sk2, sk3, sk4 = st.columns(4)
+    with sk1:
+        with st.container(border=True):
+            st.metric(
+                "Obecna wartość portfela",
+                mask_value(f"{st_res['current_total_pln']:,.0f} zł", priv_st),
+            )
+    with sk2:
+        with st.container(border=True):
+            st.metric(
+                "Wartość po szoku",
+                mask_value(f"{st_res['stressed_total_pln']:,.0f} zł", priv_st),
+                delta=f"{st_res['delta_pct']:+.2f}%",
+            )
+    with sk3:
+        with st.container(border=True):
+            st.metric(
+                "Wpływ na majątek",
+                mask_value(f"{st_res['delta_pln']:+,.0f} zł", priv_st),
+                delta=f"{st_res['delta_pct']:+.2f}%",
+                delta_color="normal",
+            )
+    with sk4:
+        with st.container(border=True):
+            cushion_pln = st_res["cushion_vs_100pct_equity_pln"]
+            cushion_pct = (
+                (cushion_pln / st_res["current_total_pln"] * 100.0)
+                if st_res["current_total_pln"] > 0
+                else 0.0
+            )
+            st.metric(
+                "Poduszka vs 100% Akcji",
+                mask_value(f"{cushion_pln:+,.0f} zł", priv_st),
+                delta=f"{cushion_pct:+.2f} pkt %",
+                help="O ile lepiej (lub gorzej) zachowuje się Twój portfel względem hipotetycznego portfela w 100% akcyjnego przy tym samym szoku dla akcji.",
+            )
+
+    cat_st_df = st_res["by_category_df"]
+    if not cat_st_df.empty:
+        with st.container(border=True):
+            st.markdown("##### 📊 Wpływ scenariusza na klasy aktywów")
+            bar_y = cat_st_df["Zmiana (%)"] if priv_st else cat_st_df["Zmiana (PLN)"]
+            bar_colors = ["#10B981" if float(v) >= 0 else "#F43F5E" for v in bar_y]
+            bar_text = [
+                f"{p:+.1f}%" if priv_st else f"{d:+,.0f} zł ({p:+.1f}%)"
+                for d, p in zip(cat_st_df["Zmiana (PLN)"], cat_st_df["Zmiana (%)"])
+            ]
+            fig_st = go.Figure(
+                go.Bar(
+                    x=cat_st_df["Kategoria"],
+                    y=bar_y,
+                    marker=dict(color=bar_colors, line=dict(color="#0B0F17", width=1)),
+                    text=bar_text,
+                    textposition="outside",
+                    textfont=dict(color="#E2E8F0"),
+                )
+            )
+            fig_st.update_layout(
+                margin=dict(l=20, r=20, t=24, b=20),
+                yaxis_title="Zmiana (%)" if priv_st else "Zmiana (PLN)",
+            )
+            style_plotly_chart(fig_st, height=340)
+            st.plotly_chart(fig_st, use_container_width=True, theme=None, key="stress_test_bar")
+
+        st.markdown("##### 📋 Rozbicie na poszczególne pozycje")
+        asset_st_df = st_res["by_asset_df"].copy()
+        if priv_st:
+            disp_st = asset_st_df[["Nazwa", "Kategoria", "Waluta", "Zmiana (%)"]].copy()
+            styled_st = apply_column_style(
+                disp_st.style,
+                style_signed_pnl,
+                subset=["Zmiana (%)"],
+            ).format({"Zmiana (%)": "{:+.2f}%"})
+        else:
+            styled_st = apply_column_style(
+                asset_st_df.style,
+                style_signed_pnl,
+                subset=["Zmiana (PLN)", "Zmiana (%)"],
+            ).format(
+                {
+                    "Obecnie (PLN)": "{:,.2f} zł",
+                    "Po szoku (PLN)": "{:,.2f} zł",
+                    "Zmiana (PLN)": "{:+,.2f} zł",
+                    "Zmiana (%)": "{:+.2f}%",
+                }
+            )
+        st.dataframe(styled_st, use_container_width=True, hide_index=True)

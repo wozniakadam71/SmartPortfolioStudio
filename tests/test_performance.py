@@ -5,6 +5,8 @@ import pandas as pd
 
 from src.performance import (
     build_equity_curve,
+    build_monthly_returns_table,
+    calculate_drawdown_series,
     calculate_max_drawdown_from_twr,
     calculate_twr_series,
     calculate_xirr,
@@ -58,6 +60,35 @@ class TestTWRAndDrawdown(unittest.TestCase):
         dd = calculate_max_drawdown_from_twr(twr)
         self.assertAlmostEqual(dd, -0.20, places=6)
 
+    def test_calculate_drawdown_series(self):
+        idx = pd.date_range("2025-01-01", periods=4, freq="D")
+        twr = pd.Series([0.0, 0.20, 0.08, 0.25], index=idx)
+        dd = calculate_drawdown_series(twr)
+        self.assertAlmostEqual(float(dd.iloc[0]), 0.0, places=4)
+        self.assertAlmostEqual(float(dd.iloc[1]), 0.0, places=4)
+        # 1.08 / 1.20 - 1 = -0.10 => -10%
+        self.assertAlmostEqual(float(dd.iloc[2]), -10.0, places=4)
+        self.assertAlmostEqual(float(dd.iloc[3]), 0.0, places=4)
+
+    def test_build_monthly_returns_table(self):
+        dates = pd.to_datetime(
+            ["2025-11-01", "2025-11-30", "2025-12-31", "2026-01-31", "2026-02-28"]
+        )
+        # wealth: 1.00 -> 1.10 (+10% Lis) -> 1.21 (+10% Gru) -> 1.1495 (-5% Sty) -> 1.26445 (+10% Lut)
+        twr_pct = pd.Series([0.0, 10.0, 21.0, 14.95, 26.445], index=dates)
+        hist = pd.DataFrame({"TWR (%)": twr_pct}, index=dates)
+        tbl = build_monthly_returns_table(hist)
+        self.assertEqual(list(tbl["Rok"]), [2026, 2025])
+        row_2025 = tbl[tbl["Rok"] == 2025].iloc[0]
+        row_2026 = tbl[tbl["Rok"] == 2026].iloc[0]
+        self.assertAlmostEqual(float(row_2025["Lis"]), 10.0, places=2)
+        self.assertAlmostEqual(float(row_2025["Gru"]), 10.0, places=2)
+        self.assertAlmostEqual(float(row_2025["Rok (%)"]), 21.0, places=2)
+        self.assertTrue(pd.isna(row_2025["Sty"]))
+        self.assertAlmostEqual(float(row_2026["Sty"]), -5.0, places=2)
+        self.assertAlmostEqual(float(row_2026["Lut"]), 10.0, places=2)
+        self.assertAlmostEqual(float(row_2026["Rok (%)"]), 4.5, places=2)
+
 
 class TestBuildEquityCurve(unittest.TestCase):
     def test_purchase_date_and_benchmark_pme(self):
@@ -96,6 +127,9 @@ class TestBuildEquityCurve(unittest.TestCase):
         self.assertAlmostEqual(res["total_invested"], 2000.0)
         # Benchmark PME: kupione 10 szt. po 100 i 10 szt. po 100 -> 20 szt. * 110 = 2200
         self.assertAlmostEqual(res["benchmark_final_value"], 2200.0)
+        self.assertIn("Drawdown (%)", hist.columns)
+        self.assertIn("Benchmark Drawdown (%)", hist.columns)
+        self.assertTrue((hist["Drawdown (%)"] <= 0.0).all())
 
     def test_bond_and_missing_ticker_fallback(self):
         market_df = pd.DataFrame(

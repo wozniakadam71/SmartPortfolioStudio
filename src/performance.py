@@ -136,6 +136,73 @@ def calculate_max_drawdown_from_twr(twr_series: pd.Series) -> float:
     return float(min_dd) if pd.notna(min_dd) else 0.0
 
 
+def calculate_drawdown_series(twr_series: pd.Series) -> pd.Series:
+    """
+    Zwraca dzienną serię obsunięcia od historycznego szczytu (drawdown) w procentach (<= 0.0)
+    na podstawie ułamkowej serii TWR (np. 0.10 = +10%).
+    """
+    if twr_series is None or twr_series.empty:
+        return pd.Series(dtype=float)
+    wealth = (1.0 + twr_series.fillna(0.0)).clip(lower=0.0)
+    running_max = wealth.cummax().replace(0.0, np.nan)
+    dd_pct = ((wealth / running_max) - 1.0).fillna(0.0) * 100.0
+    return dd_pct.clip(upper=0.0)
+
+
+def build_monthly_returns_table(history_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Buduje miesięczną tabelę stóp zwrotu (TWR %) z kolumną roczną.
+    Nie używa przestarzałych aliasów resample('M'/'ME').
+    """
+    month_labels = ["Sty", "Lut", "Mar", "Kwi", "Maj", "Cze", "Lip", "Sie", "Wrz", "Paź", "Lis", "Gru"]
+    columns = ["Rok"] + month_labels + ["Rok (%)"]
+    if history_df is None or history_df.empty or "TWR (%)" not in history_df.columns:
+        return pd.DataFrame(columns=columns)
+
+    twr = history_df["TWR (%)"].dropna()
+    if twr.empty:
+        return pd.DataFrame(columns=columns)
+
+    idx = pd.to_datetime(twr.index)
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    wealth = pd.Series(1.0 + (twr.astype(float).values / 100.0), index=idx).sort_index()
+
+    grouped = wealth.groupby([wealth.index.year, wealth.index.month])
+    period_keys = sorted(grouped.groups.keys())
+
+    monthly_returns: dict[tuple[int, int], float] = {}
+    prev_end: float | None = None
+    for ym in period_keys:
+        grp = grouped.get_group(ym)
+        end_w = float(grp.iloc[-1])
+        base_w = prev_end if prev_end is not None else float(grp.iloc[0])
+        if base_w > 0:
+            monthly_returns[ym] = ((end_w / base_w) - 1.0) * 100.0
+        else:
+            monthly_returns[ym] = 0.0
+        prev_end = end_w
+
+    years = sorted({y for y, _ in period_keys}, reverse=True)
+    rows = []
+    for yr in years:
+        row: dict = {"Rok": int(yr)}
+        ytd_factor = 1.0
+        has_any = False
+        for m_num, m_label in enumerate(month_labels, start=1):
+            val = monthly_returns.get((yr, m_num))
+            if val is not None:
+                row[m_label] = val
+                ytd_factor *= 1.0 + (val / 100.0)
+                has_any = True
+            else:
+                row[m_label] = np.nan
+        row["Rok (%)"] = (ytd_factor - 1.0) * 100.0 if has_any else np.nan
+        rows.append(row)
+
+    return pd.DataFrame(rows, columns=columns)
+
+
 def build_equity_curve(
     market_positions: pd.DataFrame,
     bonds_df: pd.DataFrame,
@@ -165,8 +232,10 @@ def build_equity_curve(
                 "Wartość Portfela (PLN)",
                 "Wpłacony Kapitał (PLN)",
                 "TWR (%)",
+                "Drawdown (%)",
                 "Benchmark (PLN)",
                 "Benchmark TWR (%)",
+                "Benchmark Drawdown (%)",
             ]
         )
         return {
@@ -316,13 +385,22 @@ def build_equity_curve(
                 bench_twr_final = float(bench_twr.iloc[-1])
                 bench_xirr = calculate_xirr(xirr_flows + [(today, bench_final)])
 
+    drawdown_pct = calculate_drawdown_series(twr_series)
+    bench_drawdown_pct = (
+        calculate_drawdown_series(bench_twr)
+        if not bench_twr.isna().all()
+        else pd.Series(np.nan, index=date_index, dtype=float)
+    )
+
     history_df = pd.DataFrame(
         {
             "Wartość Portfela (PLN)": portfolio_value,
             "Wpłacony Kapitał (PLN)": invested_capital,
             "TWR (%)": twr_series * 100.0,
+            "Drawdown (%)": drawdown_pct,
             "Benchmark (PLN)": bench_value,
             "Benchmark TWR (%)": bench_twr * 100.0,
+            "Benchmark Drawdown (%)": bench_drawdown_pct,
         },
         index=date_index,
     )
