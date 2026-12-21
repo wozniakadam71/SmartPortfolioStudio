@@ -1,0 +1,217 @@
+from datetime import datetime, timedelta
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+import yfinance as yf
+
+from src.data import (
+    get_exchange_rate,
+    get_ticker_currency,
+    get_valued_portfolio,
+    render_sidebar_profile,
+)
+from src.database import PortfolioDB
+
+try:
+    from pypfopt import EfficientFrontier, expected_returns, risk_models
+except ImportError:
+    st.error("Biblioteka 'PyPortfolioOpt' nie jest zainstalowana. Użyj: pip install PyPortfolioOpt")
+    st.stop()
+
+st.set_page_config(page_title="Narzędzia Analityczne", layout="wide")
+st.title("🛠️ Zaawansowane Narzędzia Portfelowe")
+render_sidebar_profile()
+
+
+def _extract_close_matrix(raw: pd.DataFrame, ticker_list: tuple) -> pd.DataFrame:
+    """Wyciąga macierz cen zamknięcia z yfinance niezależnie od formatu MultiIndex."""
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    if isinstance(raw.columns, pd.MultiIndex):
+        lvl0 = raw.columns.get_level_values(0)
+        col_name = "Adj Close" if "Adj Close" in lvl0 else "Close"
+        if col_name not in lvl0:
+            return pd.DataFrame()
+        df_close = raw[col_name].copy()
+    else:
+        col_name = "Adj Close" if "Adj Close" in raw.columns else "Close"
+        if col_name not in raw.columns:
+            return pd.DataFrame()
+        df_close = raw[[col_name]].rename(columns={col_name: ticker_list[0]})
+    if isinstance(df_close, pd.Series):
+        df_close = df_close.to_frame(name=ticker_list[0])
+    df_close.index = pd.to_datetime(df_close.index).tz_localize(None)
+    return df_close.sort_index()
+
+
+@st.cache_data(ttl=3600)
+def get_close_prices_history(ticker_tuple: tuple, days_back: int = 365) -> pd.DataFrame:
+    start_date = datetime.now() - timedelta(days=days_back)
+    raw = yf.download(list(ticker_tuple), start=start_date, progress=False)
+    return _extract_close_matrix(raw, ticker_tuple)
+
+
+def convert_prices_to_pln(df_prices: pd.DataFrame) -> pd.DataFrame:
+    """Przelicza historyczne szeregi cenowe aktywów na PLN przy zachowaniu skali GBp."""
+    out = pd.DataFrame(index=df_prices.index)
+    for col in df_prices.columns:
+        curr, scale = get_ticker_currency(str(col))
+        fx = get_exchange_rate(curr, "PLN")
+        out[col] = df_prices[col] * scale * fx
+    return out
+
+
+# --- WSPÓŁDZIELONE DANE ---
+db = PortfolioDB()
+df_portfolio = db.get_portfolio()
+
+if df_portfolio.empty:
+    st.warning("⚠️ Twój portfel jest pusty. Dodaj aktywa, aby korzystać z narzędzi analitycznych.")
+    st.stop()
+
+df_portfolio["ticker"] = df_portfolio["ticker"].astype(str)
+tickers = tuple(sorted({t for t in df_portfolio["ticker"].unique() if not t.startswith("#")}))
+
+if len(tickers) < 2:
+    st.info(
+        "💡 Potrzebujesz co najmniej **2 różnych aktywów giełdowych**, aby móc analizować ich powiązania i optymalizować portfel."
+    )
+    st.stop()
+
+# --- TWORZENIE ZAKŁADEK ---
+tab1, tab2 = st.tabs(["🔗 Mapa Korelacji", "🧠 Optymalizator (Algorytm Markowitza)"])
+
+# ==========================================
+# ZAKŁADKA 1: KORELACJE
+# ==========================================
+with tab1:
+    st.markdown("#### Powiązania między Twoimi aktywami")
+
+    with st.container(border=True):
+        col_info, col_legend = st.columns([1, 2])
+        with col_info:
+            st.write("**Badane pozycje:**")
+            st.caption(", ".join(tickers))
+        with col_legend:
+            st.markdown("""
+            **Jak to czytać?**
+            🟥 **Blisko 1.0:** Rosną i spadają razem (słaba dywersyfikacja).
+            ⬜ **Ok. 0.0:** Żyją własnym życiem.
+            🟦 **Blisko -1.0:** Odwrotność (świetny stabilizator).
+            """)
+
+    with st.spinner("Rysuję mapę korelacji..."):
+        try:
+            df_prices_corr = get_close_prices_history(tickers, days_back=365)
+            df_prices_corr = df_prices_corr.dropna(axis=1, how="all").ffill().dropna()
+
+            if df_prices_corr.shape[1] < 2:
+                st.error("Brak wystarczających danych historycznych.")
+            else:
+                returns = df_prices_corr.pct_change().dropna()
+                corr_matrix = returns.corr()
+
+                with st.container(border=True):
+                    fig_corr = px.imshow(
+                        corr_matrix,
+                        text_auto=".2f",
+                        aspect="auto",
+                        color_continuous_scale="RdBu_r",
+                        zmin=-1,
+                        zmax=1,
+                        labels=dict(color="Korelacja"),
+                    )
+                    fig_corr.update_layout(height=600, margin=dict(t=30, b=30, l=30, r=30))
+                    st.plotly_chart(fig_corr, use_container_width=True, key="heatmap_corr", theme="streamlit")
+        except Exception as e:
+            st.error(f"Błąd analizy: {e}")
+
+# ==========================================
+# ZAKŁADKA 2: OPTYMALIZATOR
+# ==========================================
+with tab2:
+    st.markdown("#### Poszukiwanie Portfela Idealnego (Max Sharpe Ratio, w PLN)")
+
+    with st.spinner("Przeliczanie wariancji, kowariancji i granic efektywności... 🤖"):
+        try:
+            df_prices_opt = get_close_prices_history(tickers, days_back=365 * 2)
+            df_prices_opt = df_prices_opt.dropna(axis=1, how="all").ffill().dropna()
+
+            if df_prices_opt.empty or df_prices_opt.shape[1] < 2:
+                st.error("Za mało płynnych danych historycznych do analizy algorytmem.")
+            else:
+                df_prices_pln = convert_prices_to_pln(df_prices_opt)
+
+                # Matematyka Markowitza (spójna waluta PLN)
+                mu = expected_returns.mean_historical_return(df_prices_pln)
+                S = risk_models.sample_cov(df_prices_pln)
+                ef = EfficientFrontier(mu, S)
+                ef.max_sharpe()
+                cleaned_weights = ef.clean_weights()
+                perf = ef.portfolio_performance(verbose=False)
+
+                # --- WYNIKI: KAFELKI ---
+                st.markdown("##### 🏆 Metryki dla wariantu optymalnego")
+                k1, k2, k3 = st.columns(3)
+                with k1:
+                    with st.container(border=True):
+                        st.metric("Oczekiwany Roczny Zysk", f"{perf[0] * 100:.2f}%")
+                with k2:
+                    with st.container(border=True):
+                        st.metric("Ryzyko (Zmienność)", f"{perf[1] * 100:.2f}%", delta_color="inverse")
+                with k3:
+                    with st.container(border=True):
+                        st.metric(
+                            "Wskaźnik Sharpe'a",
+                            f"{perf[2]:.2f}",
+                            help="Stosunek zysku do ryzyka. Im wyższy, tym portfel jest wydajniejszy.",
+                        )
+
+                st.markdown("---")
+
+                # --- WYNIKI: WYKRESY ---
+                c1, c2 = st.columns(2)
+
+                with c1:
+                    with st.container(border=True):
+                        st.markdown("##### ⚖️ Sugerowane Wagi (Matematyka)")
+                        df_weights = pd.DataFrame.from_dict(cleaned_weights, orient="index", columns=["Waga"])
+                        df_weights = df_weights[df_weights["Waga"] > 0.0001]
+                        fig_pie = px.pie(df_weights, values="Waga", names=df_weights.index, hole=0.4)
+                        fig_pie.update_layout(margin=dict(t=20, b=20, l=20, r=20))
+                        st.plotly_chart(fig_pie, use_container_width=True, key="opt_pie", theme="streamlit")
+
+                with c2:
+                    with st.container(border=True):
+                        st.markdown("##### 🆚 Twój Skład (PLN) vs Model Idealny")
+
+                        valued_df = get_valued_portfolio()
+                        equity_valued = valued_df[~valued_df["ticker"].str.startswith("#")]
+                        my_weights_pln = (
+                            equity_valued.groupby("ticker")["Wartość (PLN)"].sum().to_dict()
+                            if not equity_valued.empty
+                            else {}
+                        )
+                        my_total_value = sum(my_weights_pln.values())
+
+                        if my_total_value > 0:
+                            comparison_data = []
+                            for t in df_prices_pln.columns:
+                                comparison_data.append(
+                                    {
+                                        "Ticker": t,
+                                        "Obecnie (%)": (my_weights_pln.get(t, 0.0) / my_total_value) * 100.0,
+                                        "Sugerowane (%)": cleaned_weights.get(t, 0.0) * 100.0,
+                                    }
+                                )
+                            df_comp = pd.DataFrame(comparison_data).set_index("Ticker")
+
+                            fig_bar = px.bar(df_comp, barmode="group", labels={"value": "Waga w Portfelu (%)"})
+                            fig_bar.update_layout(margin=dict(t=20, b=20, l=20, r=20), legend_title_text=None)
+                            st.plotly_chart(fig_bar, use_container_width=True, key="opt_bar", theme="streamlit")
+                        else:
+                            st.info("Kup aktywa do portfela, by zobaczyć porównanie.")
+
+        except Exception as e:
+            st.error(f"Wystąpił błąd obliczeń: {e}")

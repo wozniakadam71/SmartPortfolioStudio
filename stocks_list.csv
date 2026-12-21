@@ -1,17 +1,15 @@
 ticker,name
-MSFT,Microsoft
-GOOGL,Alphabet
+MSFT,Microsoft Corporation
+GOOGL,Alphabet Inc.
 PKN.WA,PKN Orlen
 CDR.WA,CD Projekt
 PKO.WA,PKO BP
 KGH.WA,KGHM
 LPP.WA,LPP
 AAPL,Apple Inc.
-MSFT,Microsoft Corporation
-GOOGL,Alphabet Inc.
 AMZN,Amazon.com Inc.
 TSLA,Tesla Inc.
-FB,Meta Platforms Inc.
+META,Meta Platforms Inc.
 NFLX,Netflix Inc.
 NVDA,NVIDIA Corporation
 INTC,Intel Corporation
@@ -25,8 +23,8 @@ DIS,The Walt Disney Company
 KO,The Coca-Cola Company
 PEP,PepsiCo Inc.
 MCD,McDonald's Corporation
-V, Visa Inc.
-MA, Mastercard Inc.
+V,Visa Inc.
+MA,Mastercard Inc.
 JPM,JPMorgan Chase & Co.
 BAC,Bank of America Corporation
 WMT,Walmart Inc.

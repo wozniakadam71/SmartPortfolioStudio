@@ -1,38 +1,26 @@
 import streamlit as st
-import yfinance as yf
-import pandas as pd
-from src.config import MARKET_INDICES
+from src.data import get_market_indices_snapshot, render_sidebar_profile
 
 st.set_page_config(page_title="Smart Portfolio Studio", layout="wide", page_icon="📈")
 
 st.title("🚀 Smart Portfolio Studio")
+render_sidebar_profile()
 st.markdown("### Centrum dowodzenia Twoimi finansami")
 
 # --- SZYBKI PODGLĄD RYNKU ---
 st.markdown("---")
 st.markdown("#### 🌍 Puls Rynku (Na żywo)")
-col1, col2, col3, col4 = st.columns(4)
 
+indices = get_market_indices_snapshot()
+cols = st.columns(max(len(indices), 1))
 
-def get_market_change(ticker):
-    try:
-        data = yf.Ticker(ticker).fast_info
-        change = ((data.last_price - data.previous_close) / data.previous_close) * 100
-        return data.last_price, change
-    except:
-        return 0.0, 0.0
-
-
-cols = [col1, col2, col3, col4]
-for (name, ticker), col in zip(MARKET_INDICES.items(), cols):
-    price, change = get_market_change(ticker)
-
+for item, col in zip(indices, cols):
     with col:
         with st.container(border=True):
             st.metric(
-                label=name,
-                value=f"{price:,.2f}",
-                delta=f"{change:+.2f}%"
+                label=item["name"],
+                value=f"{item['price']:,.2f}",
+                delta=f"{item['change']:+.2f}%",
             )
 
 st.markdown("---")
@@ -45,12 +33,12 @@ with c1:
         st.info("👈 **Użyj menu po lewej**, aby nawigować między modułami.")
         st.subheader("🛠️ Dostępne Moduły:")
         st.markdown("""
-        * 📊 **Analiza:** Szczegółowe wykresy, wskaźniki (RSI, MACD), fundamenty i diagnoza AI.
-        * 💼 **Portfel:** Twój osobisty rejestr inwestycji. Obsługuje waluty i strategie ETF.
-        * 🔮 **Symulacje:** Obliczanie procentu składanego i prognoz na lata.
-        * 🔗 **Korelacje:** Mapa powiązań między Twoimi aktywami.
-        * 🕹️ **Symulator:** Testowanie strategii na danych historycznych.
-        * 🧠 **Optymalizator:** Algorytm Markowitza do budowy idealnego portfela.
+        * 📊 **Analiza:** Wykresy świecowe, wskaźniki (RSI, MACD, EMA), fundamenty, metryki ryzyka (Sharpe Ratio, Max Drawdown) i symulator „Kup i Trzymaj”.
+        * 💼 **Portfel:** Rejestr inwestycji z obsługą walut, obligacji skarbowych, złota, koszyków ETF oraz importu z XTB.
+        * 🔮 **Prognozy:** Kalkulator procentu składanego (*Rentier*) oraz symulacje stochastyczne *Monte Carlo*.
+        * 🛠️ **Narzędzia:** Mapa korelacji aktywów i optymalizator portfela (*Markowitz Max Sharpe*).
+        * 📜 **Historia:** Pełny dziennik wpłat i transakcji (włącznie z archiwalnymi obligacjami).
+        * 🤖 **Asystent AI:** Rozmowa z analitykiem Gemini mającym aktualny kontekst Twojego portfela.
         """)
 
 with c2:
