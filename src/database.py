@@ -1,5 +1,20 @@
+from contextlib import contextmanager
 import sqlite3
 import pandas as pd
+
+
+@contextmanager
+def _sqlite_connection(db_name: str):
+    """Otwiera połączenie SQLite, zatwierdza/cofa transakcję i zawsze je zamyka."""
+    conn = sqlite3.connect(db_name)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 class PortfolioDB:
@@ -8,7 +23,7 @@ class PortfolioDB:
         self.create_table()
 
     def _connect(self):
-        return sqlite3.connect(self.db_name)
+        return _sqlite_connection(self.db_name)
 
     def create_table(self):
         with self._connect() as conn:
@@ -26,7 +41,6 @@ class PortfolioDB:
                 )
             """)
             self._migrate_schema(cursor)
-            conn.commit()
 
     def _migrate_schema(self, cursor):
         """Bezpiecznie dodaje brakujące kolumny do starszych baz bez usuwania danych."""
@@ -34,7 +48,7 @@ class PortfolioDB:
         existing_cols = {row[1] for row in cursor.fetchall()}
 
         migrations = {
-            "timestamp": "DATETIME DEFAULT CURRENT_TIMESTAMP",
+            "timestamp": "DATETIME DEFAULT NULL",
             "currency": "TEXT DEFAULT NULL",
             "fx_rate": "REAL DEFAULT NULL",
             "status": "TEXT DEFAULT 'ACTIVE'",
@@ -66,12 +80,11 @@ class PortfolioDB:
             else:
                 cursor.execute(
                     """
-                    INSERT INTO portfolio (ticker, quantity, avg_price, currency, fx_rate, status)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO portfolio (ticker, quantity, avg_price, timestamp, currency, fx_rate, status)
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)
                     """,
                     (ticker, quantity, price, currency, fx_rate, status),
                 )
-            conn.commit()
 
     def get_portfolio(self, include_matured: bool = False):
         where_clause = "" if include_matured else "WHERE COALESCE(status, 'ACTIVE') != 'MATURED'"
@@ -88,7 +101,6 @@ class PortfolioDB:
         with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM portfolio WHERE id = ?", (position_id,))
-            conn.commit()
 
     def mark_matured(self, position_id):
         """Oznacza pozycję (np. wykupione obligacje) jako archiwalną bez jej usuwania."""
@@ -98,7 +110,6 @@ class PortfolioDB:
                 "UPDATE portfolio SET status = 'MATURED' WHERE id = ?",
                 (position_id,),
             )
-            conn.commit()
 
     def get_tickers(self):
         df = self.get_portfolio()
@@ -114,7 +125,6 @@ class PortfolioDB:
                 "UPDATE portfolio SET timestamp = ? WHERE id = ?",
                 (new_timestamp, position_id),
             )
-            conn.commit()
 
 
 class WatchlistDB:
@@ -123,7 +133,7 @@ class WatchlistDB:
         self.create_table()
 
     def _connect(self):
-        return sqlite3.connect(self.db_name)
+        return _sqlite_connection(self.db_name)
 
     def create_table(self):
         with self._connect() as conn:
@@ -135,14 +145,12 @@ class WatchlistDB:
                     added_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
             """)
-            conn.commit()
 
     def add_ticker(self, ticker):
         with self._connect() as conn:
             cursor = conn.cursor()
             try:
                 cursor.execute("INSERT INTO watchlist (ticker) VALUES (?)", (ticker,))
-                conn.commit()
             except sqlite3.IntegrityError:
                 pass  # Already exists
 
@@ -150,7 +158,6 @@ class WatchlistDB:
         with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM watchlist WHERE ticker = ?", (ticker,))
-            conn.commit()
 
     def get_tickers(self):
         query = "SELECT ticker FROM watchlist"
