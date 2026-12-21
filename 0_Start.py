@@ -208,7 +208,6 @@ with c1:
         * 🔮 **Prognozy:** Kalkulator *Rentier* (procent składany) i symulator *Monte Carlo*.
         * 🛠️ **Narzędzia:** Mapa korelacji, optymalizator *Markowitza* (z limitem wagi) i **Rebalancing (DCA)**.
         * 📜 **Historia:** Dziennik operacji, kalendarz dywidend oraz kalkulator **podatku Belki (PIT-38 / FIFO / NBP D-1)**.
-        * 🤖 **Asystent AI:** Analityk Gemini z aktualnym składem portfela i szczegółami obligacji.
         """)
 
 with c2:

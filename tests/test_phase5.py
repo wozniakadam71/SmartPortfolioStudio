@@ -1,0 +1,168 @@
+import io
+import os
+import tempfile
+import unittest
+import zipfile
+
+import pandas as pd
+
+from src.backtester import SimpleBacktester
+from src.database import PortfolioDB
+from src.xtb_importer import (
+    filter_duplicate_xtb_rows,
+    normalize_xtb_ticker,
+    parse_xtb_csv_bytes,
+    parse_xtb_excel_bytes,
+)
+
+
+def _build_minimal_xlsx(sheets: dict[str, list[list]]) -> bytes:
+    """Buduje poprawny plik .xlsx w pamięci przy użyciu stdlib zipfile (bez openpyxl)."""
+    buf = io.BytesIO()
+    sheet_names = list(sheets.keys())
+
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        wb_sheets_xml = "".join(
+            f'<sheet name="{name}" sheetId="{i + 1}" r:id="rId{i + 1}"/>'
+            for i, name in enumerate(sheet_names)
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            f'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f'<sheets>{wb_sheets_xml}</sheets></workbook>',
+        )
+        rels_xml = "".join(
+            f'<Relationship Id="rId{i + 1}" '
+            f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            f'Target="worksheets/sheet{i + 1}.xml"/>'
+            for i in range(len(sheet_names))
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'{rels_xml}</Relationships>',
+        )
+
+        for i, name in enumerate(sheet_names):
+            rows_xml = []
+            for r_idx, row in enumerate(sheets[name], start=1):
+                cells_xml = []
+                for c_idx, val in enumerate(row):
+                    col_letter = chr(ord("A") + c_idx)
+                    ref = f"{col_letter}{r_idx}"
+                    if isinstance(val, (int, float)):
+                        cells_xml.append(f'<c r="{ref}"><v>{val}</v></c>')
+                    elif val is not None:
+                        esc = str(val).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        cells_xml.append(f'<c r="{ref}" t="inlineStr"><is><t>{esc}</t></is></c>')
+                rows_xml.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+            zf.writestr(
+                f"xl/worksheets/sheet{i + 1}.xml",
+                f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(rows_xml)}</sheetData></worksheet>',
+            )
+    return buf.getvalue()
+
+
+class TestXTBImporter(unittest.TestCase):
+    def test_normalize_xtb_ticker(self):
+        self.assertEqual(normalize_xtb_ticker("XTB.PL"), "XTB.WA")
+        self.assertEqual(normalize_xtb_ticker("CSPX.UK"), "CSPX.L")
+        self.assertEqual(normalize_xtb_ticker("AAPL.US"), "AAPL")
+        self.assertEqual(normalize_xtb_ticker("MC.FR"), "MC.PA")
+
+    def test_parse_xtb_excel_all_sheets(self):
+        xlsx_bytes = _build_minimal_xlsx(
+            {
+                "OPEN POSITION": [
+                    ["Symbol", "Type", "Volume", "Open time", "Open price", "Commission"],
+                    ["XTB.PL", "BUY", 10, "2026-01-15 10:00:00", 60.5, 0.0],
+                ],
+                "CLOSED POSITION HISTORY": [
+                    ["Symbol", "Type", "Volume", "Open time", "Open price", "Close time", "Close price", "Commission"],
+                    ["AAPL.US", "BUY", 2, "2025-05-01 12:00:00", 180.0, "2026-02-01 15:00:00", 220.0, -1.5],
+                ],
+                "CASH OPERATION HISTORY": [
+                    ["Type", "Symbol", "Time", "Amount"],
+                    ["DIVIDEND", "AAPL.US", "2026-02-15 08:00:00", 10.0],
+                    ["Withholding Tax", "AAPL.US", "2026-02-15 08:00:01", -1.5],
+                ],
+            }
+        )
+        rows = parse_xtb_excel_bytes(xlsx_bytes)
+        self.assertEqual(len(rows), 4)
+        types = [r["tx_type"] for r in rows]
+        self.assertEqual(types.count("BUY"), 2)
+        self.assertEqual(types.count("SELL"), 1)
+        self.assertEqual(types.count("DIVIDEND"), 1)
+
+        div_row = next(r for r in rows if r["tx_type"] == "DIVIDEND")
+        self.assertAlmostEqual(div_row["price"], 10.0)
+        self.assertAlmostEqual(div_row["tax_withheld"], 1.5)
+
+        sell_row = next(r for r in rows if r["tx_type"] == "SELL")
+        self.assertEqual(sell_row["ticker"], "AAPL")
+        self.assertAlmostEqual(sell_row["fee"], 1.5)
+
+    def test_parse_csv_and_deduplicate(self):
+        csv_bytes = (
+            "Report header\n"
+            "Product,Instrument/Position,Ticker,Type,Volume,Open price,Open time\n"
+            "Stocks,Apple,AAPL.US,BUY,2,180.0,2026-01-10 10:00:00\n"
+            "Stocks,Orlen,PKN.PL,BUY,5,65.0,2026-01-11 10:00:00\n"
+        ).encode("utf-8")
+        parsed = parse_xtb_csv_bytes(csv_bytes)
+        self.assertEqual(len(parsed), 2)
+
+        existing = pd.DataFrame(
+            [{"ticker": "AAPL", "tx_type": "BUY", "quantity": 2.0, "avg_price": 180.0, "timestamp": "2026-01-10 12:00:00"}]
+        )
+        new_rows, skipped = filter_duplicate_xtb_rows(parsed, existing)
+        self.assertEqual(len(new_rows), 1)
+        self.assertEqual(new_rows[0]["ticker"], "PKN.WA")
+        self.assertEqual(skipped, 1)
+
+
+class TestBasketsCRUD(unittest.TestCase):
+    def test_baskets_seed_once_and_crud(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "baskets.db")
+            db = PortfolioDB(db_path)
+            initial = db.get_baskets()
+            self.assertEqual(len(initial), 2)
+
+            db.save_basket("Global 80/20", {"vwra.l": 80, "is3n.de": 20})
+            names = [b["name"] for b in db.get_baskets()]
+            self.assertIn("Global 80/20", names)
+            saved = next(b for b in db.get_baskets() if b["name"] == "Global 80/20")
+            self.assertAlmostEqual(saved["items"]["VWRA.L"], 0.8, places=4)
+            self.assertAlmostEqual(saved["items"]["IS3N.DE"], 0.2, places=4)
+
+            for b_name in list(names):
+                db.delete_basket(b_name)
+            self.assertEqual(len(db.get_baskets()), 0)
+
+            # Ponowne otwarcie bazy nie przywraca usuniętych domyślnych koszyków
+            db2 = PortfolioDB(db_path)
+            self.assertEqual(len(db2.get_baskets()), 0)
+
+
+class TestDCABacktesterComparison(unittest.TestCase):
+    def test_rising_market_lump_sum_beats_dca(self):
+        dates = pd.to_datetime(["2026-01-02", "2026-01-15", "2026-02-02", "2026-03-02"])
+        df = pd.DataFrame({"Close": [100.0, 120.0, 150.0, 200.0]}, index=dates)
+        res = SimpleBacktester(df, initial_capital=3000.0).run_dca_comparison()
+        self.assertIsNotNone(res)
+        self.assertEqual(res["months_count"], 3)
+        self.assertAlmostEqual(res["lump_sum_final"], 6000.0, places=2)
+        # DCA: 1000/100 + 1000/150 + 1000/200 = 10 + 6.6667 + 5 = 21.6667 * 200 = 4333.33
+        self.assertAlmostEqual(res["dca_final"], 4333.33, places=2)
+        self.assertGreater(res["lump_sum_final"], res["dca_final"])
+
+
+if __name__ == "__main__":
+    unittest.main()

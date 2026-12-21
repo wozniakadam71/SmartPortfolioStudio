@@ -58,36 +58,71 @@ with tab1:
             key="sim_int",
         )
 
+    col_input5, col_input6 = st.columns([1, 2])
+    with col_input5:
+        inflation_rate = st.number_input(
+            "Średnia inflacja roczna (%)",
+            min_value=0.0,
+            max_value=15.0,
+            value=3.0,
+            step=0.5,
+            key="sim_inf",
+        )
+    with col_input6:
+        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        apply_belka = st.checkbox(
+            "Uwzględnij podatek Belki (19% od zysku na końcu inwestycji)",
+            value=True,
+            key="sim_belka",
+        )
+
     # --- MATEMATYKA ---
     months = int(years) * 12
     monthly_rate = (interest_rate / 100.0) / 12.0
-    future_values, invested_cash, dates = [], [], []
+    future_gross, future_net, real_values, invested_cash, dates = [], [], [], [], []
     current_val, total_invested = float(initial_balance), float(initial_balance)
     start_date = pd.Timestamp.now()
 
     for m in range(months + 1):
-        future_values.append(current_val)
+        gain = max(0.0, current_val - total_invested)
+        tax = gain * 0.19 if apply_belka else 0.0
+        net_val = current_val - tax
+        inflation_factor = (1.0 + inflation_rate / 100.0) ** (m / 12.0)
+        real_val = net_val / inflation_factor
+
+        future_gross.append(current_val)
+        future_net.append(net_val)
+        real_values.append(real_val)
         invested_cash.append(total_invested)
         dates.append(start_date + pd.DateOffset(months=m))
         current_val = current_val * (1.0 + monthly_rate) + monthly_contribution
         total_invested += monthly_contribution
 
     # --- KPI W KAFELKACH ---
-    final_value = future_values[-1]
+    final_gross = future_gross[-1]
+    final_net = future_net[-1]
+    final_real = real_values[-1]
     final_invested = invested_cash[-1]
-    pure_profit = final_value - final_invested
-    multiplier = final_value / final_invested if final_invested > 0 else 0.0
+    pure_profit_net = final_net - final_invested
+    total_tax = final_gross - final_net
 
     st.markdown("### 📊 Wyniki Symulacji")
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        st.metric("🏁 Przewidywany Majątek", f"{final_value:,.0f} PLN")
+        st.metric("🏁 Majątek nominalny (netto)", f"{final_net:,.0f} PLN")
     with c2:
-        st.metric("💸 Wpłacisz łącznie", f"{final_invested:,.0f} PLN")
+        st.metric(
+            "🛒 Realna siła nabywcza (dziś)",
+            f"{final_real:,.0f} PLN",
+            help=f"Wartość w dzisiejszych złotówkach po uwzględnieniu inflacji {inflation_rate:.1f}% r/r.",
+        )
     with c3:
-        st.metric("📈 Czysty Zysk", f"{pure_profit:,.0f} PLN", delta="Z rynku")
+        st.metric("💸 Wpłacisz łącznie", f"{final_invested:,.0f} PLN")
     with c4:
-        st.metric("Mnożnik Kapitału", f"{multiplier:.2f}x")
+        st.metric("📈 Czysty Zysk Netto", f"{pure_profit_net:,.0f} PLN")
+
+    if apply_belka:
+        st.caption(f"ℹ️ Szacowany podatek Belki (19%) na końcu okresu: **{total_tax:,.0f} PLN**.")
 
     # --- WYKRES ---
     with st.container(border=True):
@@ -95,11 +130,20 @@ with tab1:
         fig.add_trace(
             go.Scatter(
                 x=dates,
-                y=future_values,
+                y=future_net,
                 mode="lines",
-                name="Majątek z Zyskiem",
+                name="Majątek nominalny (netto)",
                 fill="tozeroy",
                 line=dict(color="#00CC96", width=3),
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=dates,
+                y=real_values,
+                mode="lines",
+                name="Realna siła nabywcza (po inflacji)",
+                line=dict(color="#D4AF37", width=2.5),
             )
         )
         fig.add_trace(
@@ -112,11 +156,12 @@ with tab1:
             )
         )
         fig.update_layout(
-            title=f"Prognoza: {years} lat, {interest_rate}% zysku rocznie",
+            title=f"Prognoza: {years} lat, {interest_rate}% zysku, {inflation_rate}% inflacji",
             xaxis_title="Rok",
             yaxis_title="PLN",
             hovermode="x unified",
             margin=dict(l=20, r=20, t=40, b=20),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         )
         st.plotly_chart(fig, use_container_width=True, theme="streamlit", key="plot_compound")
 

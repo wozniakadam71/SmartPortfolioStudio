@@ -12,6 +12,7 @@ from src.data import (
     get_valued_portfolio,
     render_sidebar_profile,
 )
+from src.database import PortfolioDB
 from src.rebalancer import calculate_dca_rebalancing
 
 try:
@@ -305,6 +306,32 @@ with tab3:
     group_col = "Kategoria" if rebal_scope == "Klasy aktywów" else "Nazwa"
     current_series = df_portfolio.groupby(group_col)["Wartość (PLN)"].sum().sort_values(ascending=False)
     current_values_pln = {str(k): float(v) for k, v in current_series.items()}
+
+    preset_weights_pct: dict[str, float] | None = None
+    if rebal_scope == "Poszczególne aktywa":
+        saved_baskets = PortfolioDB().get_baskets()
+        if saved_baskets:
+            basket_names = ["(własne / obecne)"] + [b["name"] for b in saved_baskets]
+            chosen_preset = st.selectbox(
+                "Opcjonalnie wczytaj wagi docelowe z własnego koszyka ETF:",
+                options=basket_names,
+                key="rebal_basket_preset",
+            )
+            if chosen_preset != "(własne / obecne)":
+                b_obj = next((b for b in saved_baskets if b["name"] == chosen_preset), None)
+                if b_obj:
+                    preset_weights_pct = {t: float(w) * 100.0 for t, w in b_obj["items"].items()}
+                    ticker_vals = (
+                        df_portfolio.groupby("ticker")["Wartość (PLN)"].sum().to_dict()
+                    )
+                    current_values_pln = {
+                        str(t): float(ticker_vals.get(t, 0.0)) for t in preset_weights_pct.keys()
+                    }
+                    # Uwzględniamy również inne posiadane aktywa z wagą 0%
+                    for t_exist, v_exist in ticker_vals.items():
+                        if not str(t_exist).startswith("#") and str(t_exist) not in current_values_pln:
+                            current_values_pln[str(t_exist)] = float(v_exist)
+
     total_curr = sum(current_values_pln.values())
 
     st.markdown("##### 🎯 Docelowe wagi (%)")
@@ -313,8 +340,14 @@ with tab3:
     w_cols = st.columns(n_cols)
     target_weights: dict[str, float] = {}
 
+    preset_tag = str(st.session_state.get("rebal_basket_preset", "none")) if preset_weights_pct else "own"
     for idx, name in enumerate(items):
-        default_pct = round((current_values_pln[name] / total_curr) * 100.0, 1) if total_curr > 0 else round(100.0 / len(items), 1)
+        if preset_weights_pct is not None:
+            default_pct = round(preset_weights_pct.get(name, 0.0), 1)
+        elif total_curr > 0:
+            default_pct = round((current_values_pln[name] / total_curr) * 100.0, 1)
+        else:
+            default_pct = round(100.0 / len(items), 1)
         with w_cols[idx % n_cols]:
             target_weights[name] = st.number_input(
                 label=name,
@@ -323,7 +356,7 @@ with tab3:
                 value=float(default_pct),
                 step=1.0,
                 format="%.1f",
-                key=f"rebal_w_{rebal_scope}_{name}",
+                key=f"rebal_w_{rebal_scope}_{preset_tag}_{name}",
             )
 
     sum_weights = sum(target_weights.values())

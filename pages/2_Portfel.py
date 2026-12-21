@@ -15,7 +15,12 @@ from src.bonds import (
     get_upcoming_bond_events,
     suggest_bond_series,
 )
-from src.config import BASKET_1_STRATEGY, BASKET_2_STRATEGY, PORTFOLIO_BENCHMARKS, format_asset_name
+from src.config import (
+    DEFAULT_USER_NAME,
+    DEFAULT_USER_ROLE,
+    PORTFOLIO_BENCHMARKS,
+    format_asset_name,
+)
 from src.data import (
     clear_portfolio_caches,
     get_exchange_rate,
@@ -30,28 +35,17 @@ from src.data import (
 from src.database import PortfolioDB
 from src.performance import build_equity_curve
 from src.taxes import ACCOUNT_OPTIONS
+from src.xtb_importer import (
+    filter_duplicate_xtb_rows,
+    parse_xtb_csv_bytes,
+    parse_xtb_excel_bytes,
+)
 
 st.set_page_config(page_title="Mój Portfel", layout="wide")
 st.title("💼 Mój Portfel Inwestycyjny")
 render_sidebar_profile()
 
 db = PortfolioDB()
-
-XTB_SUFFIX_MAP = {
-    ".PL": ".WA",
-    ".UK": ".L",
-    ".US": "",
-    ".FR": ".PA",
-    ".NL": ".AS",
-}
-
-
-def normalize_xtb_ticker(raw_ticker: str) -> str:
-    clean = str(raw_ticker).strip().upper()
-    for src_suffix, dst_suffix in XTB_SUFFIX_MAP.items():
-        if clean.endswith(src_suffix):
-            return clean[: -len(src_suffix)] + dst_suffix
-    return clean
 
 
 # --- PANEL BOCZNY (DODAWANIE) ---
@@ -66,7 +60,7 @@ mode = st.sidebar.radio(
         "🏦 Obligacje (Skarbowe)",
         "🥇 Złoto (Gramy)",
         "🏦 Automat ETF",
-        "📥 Import z XTB (CSV)",
+        "📥 Import z XTB (XLSX / CSV)",
     ],
 )
 
@@ -347,172 +341,197 @@ elif mode == "🥇 Złoto (Gramy)":
             st.success(f"Dodano {weight_g}g złota!")
             st.rerun()
 
-# 4. AUTOMAT ETF (Z WSPARCIEM DLA 2 KOSZYKÓW)
+# 4. AUTOMAT ETF (WŁASNE KOSZYKI Z BAZY)
 elif mode == "🏦 Automat ETF":
     st.sidebar.markdown("---")
-    st.sidebar.info("Symuluje zakup koszyka w wybranym dniu.")
+    saved_baskets = db.get_baskets()
+    if not saved_baskets:
+        st.sidebar.info("Brak zapisanych koszyków. Utwórz własny koszyk w zakładce **⚙️ Koszyki i Ustawienia**.")
+    else:
+        st.sidebar.info("Kupuje cały koszyk według zapisanych wag (edycja w zakładce **⚙️ Koszyki i Ustawienia**).")
+        basket_map = {b["name"]: b["items"] for b in saved_baskets}
+        chosen_basket = st.sidebar.radio("Wybierz koszyk ETF:", list(basket_map.keys()))
+        active_strategy = basket_map[chosen_basket]
+        st.sidebar.caption(
+            "Skład: " + ", ".join(f"{t} ({w * 100:.0f}%)" for t, w in active_strategy.items())
+        )
 
-    chosen_basket = st.sidebar.radio("Wybierz strategię ETF:", ["Koszyk 1 (Globalny)", "Koszyk 2 (Polska + EM)"])
+        with st.sidebar.form("add_basket"):
+            total_pln = st.number_input("Kwota do zainwestowania (PLN)", min_value=50.0, step=50.0)
+            buy_date = st.date_input("Data zakupu", datetime.now().date())
+            basket_acc = st.selectbox("Konto:", options=ACCOUNT_OPTIONS, index=0)
 
-    with st.sidebar.form("add_basket"):
-        total_pln = st.number_input("Kwota do zainwestowania (PLN)", min_value=50.0, step=50.0)
-        buy_date = st.date_input("Data zakupu", datetime.now().date())
+            if st.form_submit_button("🚀 Kup Koszyk"):
+                progress_bar = st.sidebar.progress(0)
+                status_text = st.sidebar.empty()
 
-        if st.form_submit_button("🚀 Kup Koszyk"):
-            progress_bar = st.sidebar.progress(0)
-            status_text = st.sidebar.empty()
+                total_tickers = len(active_strategy)
+                is_historical = buy_date < datetime.now().date()
+                ts_str = buy_date.strftime("%Y-%m-%d 12:00:00")
+                added_count = 0
 
-            active_strategy = BASKET_1_STRATEGY if chosen_basket == "Koszyk 1 (Globalny)" else BASKET_2_STRATEGY
-            total_tickers = len(active_strategy)
-            is_historical = buy_date < datetime.now().date()
-            ts_str = buy_date.strftime("%Y-%m-%d 12:00:00")
-            added_count = 0
+                for count, (ticker, weight) in enumerate(active_strategy.items(), start=1):
+                    status_text.write(f"Przetwarzam: {ticker}...")
+                    progress_bar.progress(count / total_tickers)
 
-            for count, (ticker, weight) in enumerate(active_strategy.items(), start=1):
-                status_text.write(f"Przetwarzam: {ticker}...")
-                progress_bar.progress(count / total_tickers)
+                    target_pln = total_pln * weight
+                    try:
+                        currency, price_scale = get_ticker_currency(ticker)
+                        if is_historical:
+                            raw_price = get_historical_price(ticker, buy_date)
+                            if raw_price is None:
+                                st.sidebar.error(f"Brak danych dla {ticker} na {buy_date}")
+                                continue
+                        else:
+                            raw_price = yf.Ticker(ticker).fast_info.last_price
 
-                target_pln = total_pln * weight
-                try:
-                    currency, price_scale = get_ticker_currency(ticker)
-                    if is_historical:
-                        raw_price = get_historical_price(ticker, buy_date)
-                        if raw_price is None:
-                            st.sidebar.error(f"Brak danych dla {ticker} na {buy_date}")
+                        if not raw_price:
+                            st.sidebar.error(f"Błąd ceny dla {ticker}")
                             continue
-                    else:
-                        raw_price = yf.Ticker(ticker).fast_info.last_price
 
-                    if not raw_price:
-                        st.sidebar.error(f"Błąd ceny dla {ticker}")
-                        continue
+                        price_native = float(raw_price) * price_scale
+                        fx_rate = get_exchange_rate(currency, "PLN", buy_date if is_historical else None)
+                        price_in_pln = price_native * fx_rate
+                        qty = target_pln / price_in_pln
 
-                    price_native = float(raw_price) * price_scale
-                    fx_rate = get_exchange_rate(currency, "PLN", buy_date if is_historical else None)
-                    price_in_pln = price_native * fx_rate
-                    qty = target_pln / price_in_pln
+                        db.add_position(
+                            ticker,
+                            qty,
+                            price_native,
+                            timestamp=ts_str,
+                            currency=currency,
+                            fx_rate=fx_rate,
+                            tx_type="BUY",
+                            account=basket_acc,
+                        )
+                        added_count += 1
+                    except Exception as e:
+                        st.sidebar.error(f"Błąd dla {ticker}: {e}")
 
-                    db.add_position(
-                        ticker,
-                        qty,
-                        price_native,
-                        timestamp=ts_str,
-                        currency=currency,
-                        fx_rate=fx_rate,
-                    )
-                    added_count += 1
-                except Exception as e:
-                    st.sidebar.error(f"Błąd dla {ticker}: {e}")
+                progress_bar.empty()
+                if added_count > 0:
+                    clear_portfolio_caches()
+                    status_text.write("✅ Gotowe!")
+                    st.success(f"Zainwestowano w {added_count}/{total_tickers} pozycji z {chosen_basket}.")
+                    st.rerun()
 
-            progress_bar.empty()
-            if added_count > 0:
-                clear_portfolio_caches()
-                status_text.write("✅ Gotowe!")
-                st.success(f"Zainwestowano w {added_count}/{total_tickers} pozycji z {chosen_basket}.")
-                st.rerun()
-
-# 5. IMPORT Z XTB (CSV)
-elif mode == "📥 Import z XTB (CSV)":
+# 5. IMPORT Z XTB (XLSX / CSV)
+elif mode == "📥 Import z XTB (XLSX / CSV)":
     st.sidebar.markdown("---")
-    st.sidebar.info("Wgraj plik CSV wygenerowany w XTB (Open Positions). System automatycznie pominie duplikaty!")
+    st.sidebar.info(
+        "Wgraj raport z XTB:\n"
+        "• **`.xlsx`** — OPEN POSITION, CLOSED POSITION HISTORY (`BUY`+`SELL`) oraz CASH OPERATION HISTORY (dywidendy + WHT)\n"
+        "• **`.csv`** — Open Positions (`BUY`).\n\n"
+        "Duplikaty zostaną automatycznie pominięte!"
+    )
 
-    uploaded_file = st.sidebar.file_uploader("Wybierz plik CSV", type=["csv"])
+    uploaded_file = st.sidebar.file_uploader("Wybierz plik XTB", type=["xlsx", "csv"])
+    imp_account = st.sidebar.selectbox("Przypisz do konta:", options=ACCOUNT_OPTIONS, index=0, key="xtb_imp_acc")
+    imp_use_nbp = st.sidebar.checkbox("Pobierz kursy NBP (D-1) dla walut obcych", value=False, key="xtb_imp_nbp")
 
     if uploaded_file is not None:
-        if st.sidebar.button("⚙️ Przetwórz i Dodaj"):
-            with st.spinner("Czytam raport XTB..."):
-                try:
-                    content = uploaded_file.getvalue().decode("utf-8-sig")
-                    lines = content.splitlines()
+        raw_bytes = uploaded_file.getvalue()
+        fname = uploaded_file.name.lower()
+        parsed_rows = None
+        parse_err = None
+        try:
+            if fname.endswith(".xlsx"):
+                parsed_rows = parse_xtb_excel_bytes(raw_bytes)
+            else:
+                parsed_rows = parse_xtb_csv_bytes(raw_bytes)
+        except Exception as e:
+            parse_err = str(e)
 
-                    header_idx = -1
-                    for i, line in enumerate(lines):
-                        if line.startswith("Product,Instrument/Position,Ticker"):
-                            header_idx = i
-                            break
+        if parse_err:
+            st.sidebar.error(f"Błąd odczytu pliku: {parse_err}")
+        elif parsed_rows is not None:
+            new_rows, skipped_count = filter_duplicate_xtb_rows(
+                parsed_rows, db.get_portfolio(include_matured=True)
+            )
+            n_buy = sum(1 for r in new_rows if r["tx_type"] == "BUY")
+            n_sell = sum(1 for r in new_rows if r["tx_type"] == "SELL")
+            n_div = sum(1 for r in new_rows if r["tx_type"] == "DIVIDEND")
 
-                    if header_idx == -1:
-                        st.sidebar.error(
-                            "Nie znaleziono odpowiedniej tabeli w pliku. Upewnij się, że to raport z XTB."
-                        )
-                    else:
-                        xtb_df = pd.read_csv(io.StringIO("\n".join(lines[header_idx:])))
-                        trades = xtb_df[xtb_df["Type"].isin(["BUY"])]
+            st.sidebar.success(
+                f"Nowe: **{len(new_rows)}** (`BUY`: {n_buy}, `SELL`: {n_sell}, `DIV`: {n_div})\n\n"
+                f"Pominięte duplikaty: **{skipped_count}**"
+            )
 
-                        current_portfolio = db.get_portfolio(include_matured=True)
-                        seen_positions: list[tuple[str, float, float, str]] = []
-                        if not current_portfolio.empty:
-                            for _, exist_row in current_portfolio.iterrows():
-                                exist_ts = pd.to_datetime(exist_row.get("timestamp"), errors="coerce")
-                                exist_date = exist_ts.strftime("%Y-%m-%d") if pd.notna(exist_ts) else ""
-                                seen_positions.append(
-                                    (
-                                        str(exist_row["ticker"]),
-                                        float(exist_row["quantity"]),
-                                        float(exist_row["avg_price"]),
-                                        exist_date,
+            if new_rows:
+                with st.sidebar.expander("👀 Podgląd nowych operacji"):
+                    prev_df = pd.DataFrame(new_rows)[["tx_type", "ticker", "quantity", "price", "timestamp"]]
+                    st.dataframe(prev_df, use_container_width=True, hide_index=True)
+
+                if st.sidebar.button("✅ Zapisz zaimportowane operacje", key="xtb_imp_save"):
+                    imp_err = None
+                    saved_count = 0
+                    with st.spinner("Zapisuję operacje i przeliczam kursy FX..."):
+                        try:
+                            for item in new_rows:
+                                tk_symbol = str(item["ticker"])
+                                currency, _ = get_ticker_currency(tk_symbol)
+                                ts_str = item.get("timestamp")
+                                rate_date = pd.to_datetime(ts_str).date() if ts_str else None
+                                fx_rate = 1.0
+                                if currency != "PLN":
+                                    if imp_use_nbp and rate_date is not None:
+                                        nbp_r, _ = get_nbp_rate_d_minus_1(currency, rate_date)
+                                        fx_rate = nbp_r if nbp_r is not None else get_exchange_rate(currency, "PLN", rate_date)
+                                    else:
+                                        fx_rate = get_exchange_rate(currency, "PLN", rate_date)
+
+                                tx_type = item["tx_type"]
+                                if tx_type == "SELL":
+                                    db.add_sell(
+                                        ticker=tk_symbol,
+                                        quantity=float(item["quantity"]),
+                                        price=float(item["price"]),
+                                        timestamp=ts_str,
+                                        currency=currency,
+                                        fx_rate=fx_rate,
+                                        fee=float(item.get("fee") or 0.0),
+                                        account=imp_account,
                                     )
-                                )
+                                elif tx_type == "DIVIDEND":
+                                    db.add_dividend(
+                                        ticker=tk_symbol,
+                                        gross_amount=float(item["price"]),
+                                        timestamp=ts_str,
+                                        currency=currency,
+                                        fx_rate=fx_rate,
+                                        tax_withheld=float(item.get("tax_withheld") or 0.0),
+                                        account=imp_account,
+                                    )
+                                else:
+                                    db.add_position(
+                                        ticker=tk_symbol,
+                                        quantity=float(item["quantity"]),
+                                        price=float(item["price"]),
+                                        timestamp=ts_str,
+                                        currency=currency,
+                                        fx_rate=fx_rate,
+                                        tx_type="BUY",
+                                        fee=float(item.get("fee") or 0.0),
+                                        account=imp_account,
+                                    )
+                                saved_count += 1
+                        except Exception as e:
+                            imp_err = str(e)
 
-                        count_added = 0
-                        count_skipped = 0
-
-                        for _, row in trades.iterrows():
-                            clean_ticker = normalize_xtb_ticker(row["Ticker"])
-                            qty = pd.to_numeric(row["Volume"], errors="coerce")
-                            price = pd.to_numeric(row["Open price"], errors="coerce")
-
-                            if pd.isna(qty) or pd.isna(price) or not clean_ticker or clean_ticker == "NAN":
-                                continue
-
-                            open_time = pd.to_datetime(row.get("Open time"), errors="coerce")
-                            trade_date_str = open_time.strftime("%Y-%m-%d") if pd.notna(open_time) else ""
-                            ts_str = open_time.strftime("%Y-%m-%d %H:%M:%S") if pd.notna(open_time) else None
-
-                            is_duplicate = False
-                            for ex_t, ex_q, ex_p, ex_d in seen_positions:
-                                if (
-                                    ex_t == clean_ticker
-                                    and abs(ex_q - float(qty)) < 0.000001
-                                    and abs(ex_p - float(price)) < 0.000001
-                                    and (not trade_date_str or not ex_d or ex_d == trade_date_str)
-                                ):
-                                    is_duplicate = True
-                                    break
-
-                            if is_duplicate:
-                                count_skipped += 1
-                                continue
-
-                            currency, _ = get_ticker_currency(clean_ticker)
-                            rate_date = open_time.date() if pd.notna(open_time) else None
-                            fx_rate = get_exchange_rate(currency, "PLN", rate_date)
-
-                            db.add_position(
-                                clean_ticker,
-                                float(qty),
-                                float(price),
-                                timestamp=ts_str,
-                                currency=currency,
-                                fx_rate=fx_rate,
-                            )
-                            seen_positions.append((clean_ticker, float(qty), float(price), trade_date_str))
-                            count_added += 1
-
+                    if imp_err:
+                        st.sidebar.error(f"Błąd zapisu: {imp_err}")
+                    else:
                         clear_portfolio_caches()
-                        st.sidebar.success(
-                            f"✅ Dodano {count_added} nowych transakcji (Pominięto {count_skipped} duplikatów)."
-                        )
+                        st.sidebar.success(f"✅ Zaimportowano {saved_count} operacji!")
                         st.rerun()
-
-                except Exception as e:
-                    st.sidebar.error(f"Wystąpił błąd podczas analizy pliku: {e}")
 
 # --- WSPÓLNE DANE ---
 df = get_valued_portfolio()
 forecast_cpi, forecast_nbp = get_macro_assumptions()
 
-tab_overview, tab_bonds = st.tabs(["📊 Przegląd Portfela", "🏦 Obligacje Skarbowe"])
+tab_overview, tab_bonds, tab_settings = st.tabs(
+    ["📊 Przegląd Portfela", "🏦 Obligacje Skarbowe", "⚙️ Koszyki i Ustawienia"]
+)
 
 # ==========================================
 # ZAKŁADKA 1: PRZEGLĄD PORTFELA
@@ -1328,7 +1347,86 @@ with tab_bonds:
                     st.success("Seria usunięta!")
                     st.rerun()
 
-# --- EXPORT ---
+# ==========================================
+# ZAKŁADKA 3: KOSZYKI ETF I USTAWIENIA
+# ==========================================
+with tab_settings:
+    st.markdown("#### 🧺 Własne Koszyki ETF")
+    st.caption(
+        "Koszyki zapisane tutaj są dostępne od razu w **🏦 Automat ETF** oraz jako gotowy cel w **🛠️ Narzędzia → Rebalancing (DCA)**."
+    )
+
+    all_baskets = db.get_baskets()
+    basket_choices = ["➕ Nowy koszyk"] + [b["name"] for b in all_baskets]
+    chosen_edit_name = st.selectbox(
+        "Wybierz koszyk do edycji:",
+        options=basket_choices,
+        key="settings_basket_select",
+    )
+
+    if chosen_edit_name == "➕ Nowy koszyk":
+        default_b_name = ""
+        editor_df = pd.DataFrame([{"Ticker": "VWRA.L", "Waga (%)": 80.0}, {"Ticker": "IS3N.DE", "Waga (%)": 20.0}])
+        is_existing = False
+    else:
+        existing_b = next((b for b in all_baskets if b["name"] == chosen_edit_name), {"name": "", "items": {}})
+        default_b_name = existing_b["name"]
+        editor_df = pd.DataFrame(
+            [{"Ticker": t, "Waga (%)": round(float(w) * 100.0, 2)} for t, w in existing_b["items"].items()]
+        )
+        is_existing = True
+
+    with st.container(border=True):
+        b_name_input = st.text_input("Nazwa koszyka:", value=default_b_name, placeholder="np. Mój Globalny 80/20", key=f"b_name_{chosen_edit_name}")
+        edited_df = st.data_editor(
+            editor_df,
+            num_rows="dynamic",
+            use_container_width=True,
+            key=f"b_editor_{chosen_edit_name}",
+            column_config={
+                "Ticker": st.column_config.TextColumn("Ticker (Yahoo Finance)", required=True),
+                "Waga (%)": st.column_config.NumberColumn("Waga (%)", min_value=0.0, max_value=100.0, step=1.0, format="%.2f"),
+            },
+        )
+        bc1, bc2 = st.columns([1, 1])
+        with bc1:
+            if st.button("💾 Zapisz koszyk", type="primary", key=f"b_save_{chosen_edit_name}"):
+                items_dict = {}
+                for _, er in edited_df.iterrows():
+                    tk_val = er.get("Ticker")
+                    wt_val = er.get("Waga (%)")
+                    if pd.notna(tk_val) and str(tk_val).strip() and pd.notna(wt_val) and float(wt_val) > 0:
+                        items_dict[str(tk_val).strip().upper()] = float(wt_val)
+                try:
+                    db.save_basket(b_name_input, items_dict)
+                    st.success(f"Zapisano koszyk **{b_name_input}** (wagi automatycznie znormalizowane do 100%)!")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Nie udało się zapisać koszyka: {exc}")
+        with bc2:
+            if is_existing:
+                if st.button("🗑️ Usuń koszyk", key=f"b_del_{chosen_edit_name}"):
+                    db.delete_basket(chosen_edit_name)
+                    st.warning(f"Usunięto koszyk **{chosen_edit_name}**.")
+                    st.rerun()
+
+    st.markdown("---")
+    st.markdown("#### 🧑‍💻 Profil Użytkownika")
+    with st.container(border=True):
+        cur_name = db.get_setting("user_name", DEFAULT_USER_NAME) or DEFAULT_USER_NAME
+        cur_role = db.get_setting("user_role", DEFAULT_USER_ROLE) or DEFAULT_USER_ROLE
+        pc1, pc2 = st.columns(2)
+        with pc1:
+            new_user_name = st.text_input("Twoje imię / nazwa:", value=cur_name, key="prof_name")
+        with pc2:
+            new_user_role = st.text_input("Podpis pod imieniem:", value=cur_role, key="prof_role")
+        if st.button("💾 Zapisz profil", key="prof_save"):
+            db.set_setting("user_name", new_user_name.strip() or DEFAULT_USER_NAME)
+            db.set_setting("user_role", new_user_role.strip() or DEFAULT_USER_ROLE)
+            st.toast("Profil zaktualizowany!", icon="✅")
+            st.rerun()
+
+# --- EXPORT I KOPIA BAZY ---
 st.sidebar.markdown("---")
 st.sidebar.header("💾 Bezpieczeństwo")
 
@@ -1355,3 +1453,15 @@ if not df.empty:
             file_name=f"portfel_backup_{datetime.now().strftime('%Y%m%d')}.csv",
             mime="text/csv",
         )
+
+try:
+    with open(db.db_name, "rb") as db_fh:
+        db_bytes = db_fh.read()
+    st.sidebar.download_button(
+        label="🗄️ Kopia całej bazy (portfolio.db)",
+        data=db_bytes,
+        file_name=f"portfolio_backup_{datetime.now().strftime('%Y%m%d')}.db",
+        mime="application/octet-stream",
+    )
+except Exception:
+    pass

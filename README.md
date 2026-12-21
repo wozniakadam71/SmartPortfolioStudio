@@ -7,14 +7,14 @@ Aplikacja webowa do analizy fundamentalnej i technicznej oraz kompleksowego zarz
 
 ## Moduły
 1. **Dashboard Startowy (`0_Start.py`)** — Puls rynku na żywo (S&P 500, DAX, Bitcoin, Złoto), KPI portfela (brutto i netto), wykres alokacji wg klas aktywów, najbliższe zdarzenia obligacyjne oraz ostatnie operacje.
-2. **Analiza (`pages/1_Analiza.py`)** — Wykresy świecowe, wskaźniki (RSI Wildera, MACD, EMA), panel sygnałów technicznych, fundamenty, radar fundamentalny, metryki ryzyka (Sharpe Ratio, Max Drawdown), benchmark oraz symulator *Kup i Trzymaj*.
+2. **Analiza (`pages/1_Analiza.py`)** — Wykresy świecowe, wyszukiwanie spółek z katalogu `stocks_list.csv`, wskaźniki (RSI Wildera, MACD, EMA), panel sygnałów technicznych, fundamenty, radar fundamentalny, metryki ryzyka (Sharpe Ratio, Max Drawdown), benchmark oraz symulator **Jednorazowo (Lump Sum) vs Regularnie (DCA)**.
 3. **Portfel (`pages/2_Portfel.py`)**:
-   * **Przegląd Portfela:** obsługa zakupów (`BUY`), sprzedaży (`SELL`), dywidend (`DIVIDEND`), złota w gramach, koszyków ETF oraz importu XTB CSV; **prawdziwa krzywa kapitału** od pierwszej transakcji z **XIRR**, **TWR**, **Max Drawdown** i benchmarkiem **PME** w PLN.
+   * **Przegląd Portfela:** obsługa zakupów (`BUY`), sprzedaży (`SELL`), dywidend (`DIVIDEND`), złota w gramach, dynamicznych koszyków ETF oraz pełnego importera **XTB (`.xlsx` i `.csv`)** z podglądem i deduplikacją; **prawdziwa krzywa kapitału** od pierwszej transakcji z **XIRR**, **TWR**, **Max Drawdown** i benchmarkiem **PME** w PLN; eksport `.xlsx`/`.csv` oraz kopia całej bazy `portfolio.db`.
    * **Obligacje Skarbowe:** pełny silnik dla `OTS`, `ROR`, `DOR`, `TOS`, `COI`, `EDO` — indeksacja CPI/NBP + marża, podłoga deflacyjna 0%, kapitalizacja vs wypłaty okresowe, opłata za wcześniejszy wykup (bez naruszania nominału), 19% podatek Belki, wycena *„na rękę dziś”*, kalendarz zdarzeń i harmonogram okresów.
-4. **Prognozy (`pages/3_Prognozy.py`)** — Kalkulator procentu składanego (*Rentier*) i symulator *Monte Carlo*.
-5. **Narzędzia (`pages/4_Narzedzia.py`)** — Mapa korelacji, optymalizator portfela (*Markowitz Max Sharpe / Min Volatility* w PLN z limitem wagi) oraz **Rebalancing (DCA)** metodą samych dokupów.
+   * **Koszyki i Ustawienia:** edycja własnych koszyków ETF (wykorzystywanych w *Automacie ETF* i *Rebalancingu DCA*) oraz profilu użytkownika.
+4. **Prognozy (`pages/3_Prognozy.py`)** — Kalkulator procentu składanego (*Rentier*) z uwzględnieniem **inflacji** i **podatku Belki (19%)** oraz symulator *Monte Carlo*.
+5. **Narzędzia (`pages/4_Narzedzia.py`)** — Mapa korelacji, optymalizator portfela (*Markowitz Max Sharpe / Min Volatility* w PLN z limitem wagi) oraz **Rebalancing (DCA)** metodą samych dokupów (z możliwością wczytania własnego koszyka ETF).
 6. **Operacje, Dywidendy i Podatki (`pages/5_Historia.py`)** — 3-zakładkowe centrum: dziennik operacji (`BUY`/`SELL`/`DIVIDEND`/`OBLIGACJE`), zarejestrowane dywidendy + kalendarz z Yahoo Finance oraz szacunkowy **kalkulator podatku Belki (PIT-38 / FIFO)** z obsługą **IKE/IKZE**, oficjalnych kursów **NBP (D-1)** i eksportu `.csv`.
-7. **Asystent AI (`pages/6_AsystentAI.py`)** — Czat z analitykiem Google Gemini (dual SDK: `google-genai` / `google-generativeai`) z pełnym kontekstem portfela i obligacji.
 
 ## Technologie
 * **Python 3.10+**
@@ -24,8 +24,8 @@ Aplikacja webowa do analizy fundamentalnej i technicznej oraz kompleksowego zarz
 * **yfinance** (dane giełdowe, dywidendy i kursy FX)
 * **NBP API (`api.nbp.pl`)** (oficjalne kursy średnie D-1 do PIT-38)
 * **PyPortfolioOpt** (optymalizacja Markowitza)
+* **OpenPyXL & XlsxWriter** (import/eksport plików Excel)
 * **SQLite** (lokalna baza z automatyczną migracją schematu)
-* **Google Gemini SDK (`google-genai`)** (Asystent AI)
 
 ## Instrukcja Uruchomienia
 

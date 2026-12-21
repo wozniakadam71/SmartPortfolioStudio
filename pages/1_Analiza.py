@@ -30,14 +30,31 @@ st.sidebar.header("Wybór Aktywa")
 db = WatchlistDB()
 saved_tickers = db.get_tickers()
 
-source_option = st.sidebar.radio("Źródło listy:", ["⭐ Moje Ulubione", "Predefiniowane"], horizontal=True)
+source_option = st.sidebar.radio(
+    "Źródło listy:",
+    ["⭐ Moje Ulubione", "Predefiniowane", "🔍 Katalog (CSV)"],
+    horizontal=False,
+)
 
 if source_option == "⭐ Moje Ulubione":
     current_list = saved_tickers if saved_tickers else ["AAPL", "NVDA", "BTC-USD"]
+    selected_ticker_from_list = st.sidebar.selectbox("Wybierz spółkę:", options=current_list, index=0)
+elif source_option == "Predefiniowane":
+    selected_ticker_from_list = st.sidebar.selectbox("Wybierz spółkę:", options=PREDEFINED_TICKERS, index=0)
 else:
-    current_list = PREDEFINED_TICKERS
+    try:
+        catalog_df = pd.read_csv("stocks_list.csv").dropna(subset=["ticker"])
+        catalog_df["label"] = catalog_df["ticker"].astype(str).str.strip() + " — " + catalog_df["name"].astype(str).str.strip()
+        chosen_label = st.sidebar.selectbox(
+            "Szukaj po nazwie lub tickerze:",
+            options=catalog_df["label"].tolist(),
+            index=0,
+        )
+        selected_ticker_from_list = chosen_label.split(" — ")[0].strip().upper()
+    except Exception:
+        st.sidebar.warning("Brak pliku stocks_list.csv — używam listy predefiniowanej.")
+        selected_ticker_from_list = st.sidebar.selectbox("Wybierz spółkę:", options=PREDEFINED_TICKERS, index=0)
 
-selected_ticker_from_list = st.sidebar.selectbox("Wybierz spółkę:", options=current_list, index=0)
 custom_ticker = st.sidebar.text_input("Lub wpisz symbol ręcznie:", placeholder="np. PLTR, XTB.WA").upper().strip()
 ticker = custom_ticker if custom_ticker else selected_ticker_from_list
 
@@ -85,10 +102,6 @@ benchmark_ticker = benchmarks_dict[selected_bench_label]
 
 if benchmark_ticker == "CUSTOM":
     benchmark_ticker = st.sidebar.text_input("Wpisz symbol benchmarku:", value="MSFT").upper().strip()
-
-# Stopka Autora
-st.sidebar.markdown("---")
-st.sidebar.info("**Adam Woźniak**")
 
 # --- GŁÓWNY PANEL ---
 company_name = ticker_info.get("longName") or ticker_info.get("shortName") or ticker
@@ -491,30 +504,92 @@ if "RSI" in df.columns:
         fig_rsi.update_layout(title=f"RSI dla {ticker}", hovermode="x unified", margin=dict(l=20, r=20, t=40, b=20))
         st.plotly_chart(fig_rsi, use_container_width=True, key="rsi_chart")
 
-# SYMULATOR INWESTYCJI (BUY & HOLD)
+# PORÓWNANIE STRATEGII: LUMP SUM vs DCA
 st.markdown("---")
-st.subheader("🕹️ Symulator „Kup i Trzymaj” (Buy & Hold)")
+st.subheader("🕹️ Symulator Strategii: Jednorazowo (Lump Sum) vs Regularnie (DCA)")
 
 with st.container(border=True):
-    col_sim1, col_sim2 = st.columns([1, 2])
+    col_sim1, col_sim2 = st.columns([1, 2.2])
     with col_sim1:
-        investment = st.number_input(f"Kwota inwestycji ({currency}):", min_value=100, value=10000, step=100)
-        run_sim = st.button("Oblicz zysk")
+        investment = st.number_input(
+            f"Łączny kapitał do zainwestowania ({currency}):",
+            min_value=100,
+            value=10000,
+            step=500,
+        )
+        st.caption(
+            "Porównuje jednorazowy zakup na początku okresu z równym podziałem kapitału "
+            "na zakupy w pierwszym dniu sesyjnym każdego miesiąca."
+        )
 
-    with col_sim2:
-        if run_sim:
-            if len(df) < 2:
-                st.error("Za mało danych do symulacji (wymagane min. 2 sesje).")
+    if len(df) < 2:
+        with col_sim2:
+            st.error("Za mało danych do symulacji (wymagane min. 2 sesje).")
+    else:
+        backtester = SimpleBacktester(df, initial_capital=investment)
+        res_dca = backtester.run_dca_comparison()
+        with col_sim2:
+            if not res_dca:
+                st.error("Nie udało się przeprowadzić symulacji dla podanych danych.")
             else:
-                backtester = SimpleBacktester(df, initial_capital=investment)
-                res = backtester.run_strategy()
-                if not res:
-                    st.error("Nie udało się przeprowadzić symulacji dla podanych danych.")
-                else:
-                    m1, m2, m3 = st.columns(3)
-                    m1.metric("Wartość końcowa", f"{res['final_value']:.2f} {currency}")
-                    m2.metric("Zysk/Strata", f"{res['profit']:.2f} {currency}", delta_color="normal")
-                    m3.metric("ROI", f"{res['roi']:.2f}%", delta=f"{res['roi']:.2f}%")
+                m1, m2, m3 = st.columns(3)
+                m1.metric(
+                    "Jednorazowo (Lump Sum)",
+                    f"{res_dca['lump_sum_final']:,.2f} {currency}",
+                    delta=f"{res_dca['lump_sum_roi']:+.2f}%",
+                )
+                m2.metric(
+                    f"Regularnie DCA ({res_dca['months_count']} mies.)",
+                    f"{res_dca['dca_final']:,.2f} {currency}",
+                    delta=f"{res_dca['dca_roi']:+.2f}%",
+                )
+                diff_val = res_dca["lump_sum_final"] - res_dca["dca_final"]
+                winner = "Lump Sum" if diff_val >= 0 else "DCA"
+                m3.metric(
+                    "Przewaga strategii",
+                    winner,
+                    delta=f"{abs(diff_val):,.2f} {currency}",
+                    delta_color="off",
+                )
+
+        if res_dca:
+            curves = res_dca["curves_df"]
+            fig_dca = go.Figure()
+            fig_dca.add_trace(
+                go.Scatter(
+                    x=curves.index,
+                    y=curves["Jednorazowo (Lump Sum)"],
+                    mode="lines",
+                    name="Jednorazowo (Lump Sum)",
+                    line=dict(color="#D4AF37", width=2.5),
+                )
+            )
+            fig_dca.add_trace(
+                go.Scatter(
+                    x=curves.index,
+                    y=curves["Regularnie (DCA)"],
+                    mode="lines",
+                    name=f"Regularnie (DCA, {res_dca['monthly_chunk']:,.0f} {currency}/mies.)",
+                    line=dict(color="#00CC96", width=2.5),
+                )
+            )
+            fig_dca.add_trace(
+                go.Scatter(
+                    x=curves.index,
+                    y=curves["Wpłacony kapitał (DCA)"],
+                    mode="lines",
+                    name="Wpłacony kapitał (DCA)",
+                    line=dict(color="#EF553B", width=1.5, dash="dash"),
+                )
+            )
+            fig_dca.update_layout(
+                height=320,
+                hovermode="x unified",
+                margin=dict(l=20, r=20, t=20, b=20),
+                yaxis_title=currency,
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_dca, use_container_width=True, key="lump_sum_vs_dca_chart")
 
 # NEWSY
 st.markdown("---")

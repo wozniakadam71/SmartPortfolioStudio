@@ -1,8 +1,10 @@
 from contextlib import contextmanager
+import json
 import sqlite3
 import pandas as pd
 
 from src.bonds import parse_legacy_bond_ticker
+from src.config import BASKET_1_STRATEGY, BASKET_2_STRATEGY
 
 
 @contextmanager
@@ -70,8 +72,35 @@ class PortfolioDB:
                     value TEXT NOT NULL
                 )
             """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS baskets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    items_json TEXT NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
             self._migrate_schema(cursor)
             self._migrate_legacy_bonds(cursor)
+            self._seed_default_baskets(cursor)
+
+    def _seed_default_baskets(self, cursor):
+        """Jednorazowo dodaje domyślne koszyki ETF (nie przywraca ich po usunięciu)."""
+        cursor.execute("SELECT value FROM app_settings WHERE key = 'baskets_seeded'")
+        if cursor.fetchone() is not None:
+            return
+        defaults = [
+            ("Koszyk 1 (Globalny)", BASKET_1_STRATEGY),
+            ("Koszyk 2 (Polska + EM)", BASKET_2_STRATEGY),
+        ]
+        for b_name, b_items in defaults:
+            cursor.execute(
+                "INSERT OR IGNORE INTO baskets (name, items_json) VALUES (?, ?)",
+                (b_name, json.dumps(b_items)),
+            )
+        cursor.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('baskets_seeded', '1')"
+        )
 
     def _migrate_schema(self, cursor):
         """Bezpiecznie dodaje brakujące kolumny do starszych baz bez usuwania danych."""
@@ -454,6 +483,55 @@ class PortfolioDB:
                 """,
                 (key, str(value)),
             )
+
+    # --- WŁASNE KOSZYKI ETF ---
+    def get_baskets(self) -> list[dict]:
+        """Zwraca listę własnych koszyków ETF zapisanych w bazie."""
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, name, items_json FROM baskets ORDER BY id ASC")
+            rows = cursor.fetchall()
+        baskets = []
+        for b_id, name, raw_json in rows:
+            try:
+                items = json.loads(raw_json)
+                if isinstance(items, dict):
+                    baskets.append({"id": int(b_id), "name": str(name), "items": items})
+            except Exception:
+                continue
+        return baskets
+
+    def save_basket(self, name: str, items: dict[str, float]):
+        """Zapisuje lub aktualizuje koszyk ETF (automatycznie normalizuje wagi do 1.0)."""
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("Nazwa koszyka nie może być pusta.")
+        cleaned: dict[str, float] = {}
+        for ticker, weight in items.items():
+            t = str(ticker or "").strip().upper()
+            w = float(weight or 0.0)
+            if t and w > 0:
+                cleaned[t] = cleaned.get(t, 0.0) + w
+        if not cleaned:
+            raise ValueError("Koszyk musi zawierać co najmniej 1 ticker z dodatnią wagą.")
+        total_w = sum(cleaned.values())
+        normalized = {t: round(w / total_w, 6) for t, w in cleaned.items()}
+
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO baskets (name, items_json)
+                VALUES (?, ?)
+                ON CONFLICT(name) DO UPDATE SET items_json = excluded.items_json
+                """,
+                (clean_name, json.dumps(normalized)),
+            )
+
+    def delete_basket(self, name: str):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM baskets WHERE name = ?", (str(name).strip(),))
 
 
 class WatchlistDB:

@@ -5,4 +5,4 @@ yfinance>=0.2.40
 plotly
 pyportfolioopt
 xlsxwriter
-google-genai
+openpyxl

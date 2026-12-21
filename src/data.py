@@ -633,93 +633,6 @@ def get_market_indices_snapshot() -> list[dict]:
 
 
 @st.cache_data(ttl=600)
-def get_portfolio_history_6m(
-    equities_tuple: tuple,
-    bonds_tuple: tuple,
-    forecast_cpi: float = DEFAULT_FORECAST_CPI,
-    forecast_nbp: float = DEFAULT_FORECAST_NBP,
-) -> pd.Series:
-    """
-    Oblicza 6-miesięczną historię wartości obecnego składu portfela w PLN
-    przy użyciu jednego zapytania zbiorczego dla akcji/ETF/krypto oraz silnika obligacji.
-    """
-    end_date = datetime.now()
-    start_date = end_date - timedelta(days=180)
-    history_series = []
-
-    if equities_tuple:
-        eq_map = {t: float(q) for t, q in equities_tuple}
-        eq_tickers = list(eq_map.keys())
-        try:
-            raw = yf.download(eq_tickers, start=start_date, progress=False)
-            if raw is not None and not raw.empty:
-                if isinstance(raw.columns, pd.MultiIndex):
-                    price_col = "Adj Close" if "Adj Close" in raw.columns.get_level_values(0) else "Close"
-                    close_df = raw[price_col] if price_col in raw.columns.get_level_values(0) else pd.DataFrame()
-                else:
-                    price_col = "Adj Close" if "Adj Close" in raw.columns else "Close"
-                    close_df = raw[[price_col]].rename(columns={price_col: eq_tickers[0]}) if price_col in raw.columns else pd.DataFrame()
-
-                for t, qty in eq_map.items():
-                    if t in close_df.columns:
-                        prices = close_df[t].dropna()
-                        if prices.empty:
-                            continue
-                        curr, scale = get_ticker_currency(t)
-                        fx = get_exchange_rate(curr, "PLN")
-                        series = prices * scale * qty * fx
-                        series.index = pd.to_datetime(series.index).tz_localize(None)
-                        series.name = t
-                        history_series.append(series)
-        except Exception as exc:
-            logger.warning("Błąd pobierania historii portfela: %s", exc)
-
-    if history_series:
-        combined_df = pd.concat(history_series, axis=1).sort_index().ffill().bfill()
-        date_index = combined_df.index
-        history_series = [combined_df[col] for col in combined_df.columns]
-    else:
-        date_index = pd.date_range(start=start_date.date(), end=end_date.date(), freq="D")
-
-    for idx, bond_item in enumerate(bonds_tuple):
-        bond_values = []
-        if len(bond_item) >= 8:
-            series, btype, units, purchase_date, maturity_date, first_rate, margin, early_fee = bond_item[:8]
-            bond_dict = {
-                "series": series,
-                "bond_type": btype,
-                "units": units,
-                "purchase_date": purchase_date,
-                "maturity_date": maturity_date,
-                "first_rate": first_rate,
-                "margin": margin,
-                "early_redemption_fee": early_fee,
-            }
-            for d in date_index:
-                d_date = d.to_pydatetime().date()
-                val = evaluate_bond(
-                    bond_dict,
-                    as_of_date=d_date,
-                    forecast_cpi=forecast_cpi,
-                    forecast_nbp=forecast_nbp,
-                )["gross_value"]
-                bond_values.append(val)
-        else:
-            bond_ticker, cost_pln, timestamp_iso = bond_item
-            for d in date_index:
-                d_naive = d.to_pydatetime().replace(tzinfo=None)
-                val, _, _ = calculate_bond_value(bond_ticker, float(cost_pln), timestamp_iso, as_of_date=d_naive)
-                bond_values.append(val)
-        history_series.append(pd.Series(bond_values, index=date_index, name=f"BOND_{idx}"))
-
-    if not history_series:
-        return pd.Series(dtype=float)
-
-    final_df = pd.concat(history_series, axis=1)
-    return final_df.sum(axis=1)
-
-
-@st.cache_data(ttl=600)
 def get_historical_prices_in_pln(tickers_tuple: tuple, start_date_iso: str) -> pd.DataFrame:
     """
     Pobiera dzienne ceny zamknięcia dla listy tickerów oraz historyczne kursy FX,
@@ -817,7 +730,6 @@ def clear_portfolio_caches():
         get_valued_portfolio,
         get_portfolio_snapshot,
         get_batch_prices,
-        get_portfolio_history_6m,
         get_historical_prices_in_pln,
         get_portfolio_dividends_calendar,
     ):
@@ -828,7 +740,15 @@ def clear_portfolio_caches():
 
 
 def render_sidebar_profile():
-    """Rysuje globalny profil użytkownika na pasku bocznym."""
+    """Rysuje globalny profil użytkownika na pasku bocznym (imię/rola z bazy lub domyślne)."""
+    try:
+        db = PortfolioDB()
+        user_name = db.get_setting("user_name", DEFAULT_USER_NAME) or DEFAULT_USER_NAME
+        user_role = db.get_setting("user_role", DEFAULT_USER_ROLE) or DEFAULT_USER_ROLE
+    except Exception:
+        user_name = DEFAULT_USER_NAME
+        user_role = DEFAULT_USER_ROLE
+
     st.sidebar.markdown(
         f"""
         <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 20px;">
@@ -836,8 +756,8 @@ def render_sidebar_profile():
                 🧑‍💻
             </div>
             <div>
-                <h3 style="margin: 0; padding: 0; font-size: 18px; color: #F0F2F6;">Witaj, {DEFAULT_USER_NAME}!</h3>
-                <p style="margin: 0; padding: 0; font-size: 12px; color: #8C9BB0;">{DEFAULT_USER_ROLE}</p>
+                <h3 style="margin: 0; padding: 0; font-size: 18px; color: #F0F2F6;">Witaj, {user_name}!</h3>
+                <p style="margin: 0; padding: 0; font-size: 12px; color: #8C9BB0;">{user_role}</p>
             </div>
         </div>
         """,
