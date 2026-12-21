@@ -79,6 +79,15 @@ MARKET_INDICES = {
     "🥇 Złoto": "GC=F",
 }
 
+PORTFOLIO_BENCHMARKS = {
+    "Brak": None,
+    "S&P 500 (SPY w PLN)": "SPY",
+    "MSCI World (IWDA.L w PLN)": "IWDA.L",
+    "NASDAQ 100 (QQQ w PLN)": "QQQ",
+    "WIG20 TR (ETF Beta)": "ETFBW20TR.WA",
+    "Złoto (GLD w PLN)": "GLD",
+}
+
 
 # --- KATEGORIE I FORMATOWANIE ---
 def assign_category(ticker):

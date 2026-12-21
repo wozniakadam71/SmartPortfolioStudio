@@ -1,11 +1,18 @@
+import json
 import logging
 import re
 from datetime import datetime, timedelta
+from urllib.request import urlopen
 
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
+from src.bonds import (
+    DEFAULT_FORECAST_CPI,
+    DEFAULT_FORECAST_NBP,
+    evaluate_bond,
+)
 from src.config import (
     DEFAULT_USER_NAME,
     DEFAULT_USER_ROLE,
@@ -17,6 +24,7 @@ from src.config import (
     infer_currency_from_ticker,
 )
 from src.database import PortfolioDB
+from src.taxes import calculate_fifo_lots_and_realized
 
 logger = logging.getLogger(__name__)
 
@@ -253,13 +261,144 @@ def get_batch_prices(tickers: tuple) -> dict:
         return {}
 
 
+def get_macro_assumptions(db_name: str = "portfolio.db") -> tuple[float, float]:
+    """Odczytuje zapisane założenia prognozy inflacji CPI i stopy NBP z bazy."""
+    db = PortfolioDB(db_name)
+    raw_cpi = db.get_setting("forecast_cpi", str(DEFAULT_FORECAST_CPI))
+    raw_nbp = db.get_setting("forecast_nbp", str(DEFAULT_FORECAST_NBP))
+    try:
+        cpi = float(raw_cpi)
+    except (TypeError, ValueError):
+        cpi = DEFAULT_FORECAST_CPI
+    try:
+        nbp = float(raw_nbp)
+    except (TypeError, ValueError):
+        nbp = DEFAULT_FORECAST_NBP
+    return cpi, nbp
+
+
+@st.cache_data(ttl=86400)
+def get_nbp_rate_d_minus_1(currency: str, tx_date) -> tuple[float | None, str | None]:
+    """
+    Pobiera oficjalny średni kurs NBP (Tabela A) z ostatniego dnia roboczego
+    poprzedzającego transakcję (D-1) do celów podatkowych PIT-38.
+    """
+    curr = str(currency or "PLN").strip().upper()
+    if curr in ("GBp", "GBX"):
+        curr = "GBP"
+    target_dt = pd.to_datetime(tx_date, errors="coerce")
+    if pd.isna(target_dt):
+        return None, None
+    tx_d = target_dt.date()
+    if curr == "PLN":
+        return 1.0, tx_d.isoformat()
+
+    end_d = tx_d - timedelta(days=1)
+    start_d = tx_d - timedelta(days=10)
+    url = (
+        f"https://api.nbp.pl/api/exchangerates/rates/a/{curr.lower()}/"
+        f"{start_d.isoformat()}/{end_d.isoformat()}/?format=json"
+    )
+    try:
+        with urlopen(url, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        rates = payload.get("rates", [])
+        if rates:
+            last = rates[-1]
+            return float(last["mid"]), str(last["effectiveDate"])
+    except Exception as exc:
+        logger.warning("Nie udało się pobrać kursu NBP D-1 dla %s (%s): %s", curr, tx_d, exc)
+    return None, None
+
+
+@st.cache_data(ttl=3600)
+def get_portfolio_dividends_calendar(holdings_tuple: tuple) -> pd.DataFrame:
+    """
+    Pobiera ostatnie wypłaty, daty ex-dividend oraz szacowany roczny przychód brutto (PLN)
+    dla posiadanych spółek i ETF-ów dywidendowych.
+    """
+    cols = [
+        "Ticker",
+        "Nazwa",
+        "Ilość",
+        "Waluta",
+        "Ostatnia dywidenda / szt.",
+        "Data ostatniej / Ex-Date",
+        "Roczna dywidenda / szt.",
+        "Szac. roczny przychód brutto (PLN)",
+    ]
+    if not holdings_tuple:
+        return pd.DataFrame(columns=cols)
+
+    rows = []
+    one_year_ago = pd.Timestamp.now() - pd.Timedelta(days=370)
+    for ticker, total_qty in holdings_tuple:
+        t = str(ticker)
+        qty = float(total_qty)
+        if qty <= 0 or t.startswith("#"):
+            continue
+        try:
+            tk = yf.Ticker(t)
+            info = tk.info or {}
+            divs = tk.dividends
+            if divs is not None and not divs.empty:
+                divs_clean = divs.copy()
+                divs_clean.index = pd.to_datetime(divs_clean.index).tz_localize(None)
+                last_div = float(divs_clean.iloc[-1])
+                last_date = divs_clean.index[-1].strftime("%d.%m.%Y")
+                annual_div = float(divs_clean[divs_clean.index >= one_year_ago].sum())
+            else:
+                last_div = float(info.get("lastDividendValue") or 0.0)
+                ex_ts = info.get("exDividendDate")
+                last_date = (
+                    datetime.fromtimestamp(int(ex_ts)).strftime("%d.%m.%Y")
+                    if ex_ts
+                    else "---"
+                )
+                annual_div = float(info.get("dividendRate") or 0.0)
+
+            if last_div <= 0 and annual_div <= 0:
+                continue
+
+            curr, scale = get_ticker_currency(t)
+            fx = get_exchange_rate(curr, "PLN")
+            annual_pln = annual_div * scale * qty * fx
+            ex_ts = info.get("exDividendDate")
+            if ex_ts:
+                ex_dt = datetime.fromtimestamp(int(ex_ts)).strftime("%d.%m.%Y")
+                date_label = ex_dt
+            else:
+                date_label = last_date
+
+            rows.append(
+                {
+                    "Ticker": t,
+                    "Nazwa": format_asset_name(t),
+                    "Ilość": qty,
+                    "Waluta": curr,
+                    "Ostatnia dywidenda / szt.": last_div * scale,
+                    "Data ostatniej / Ex-Date": date_label,
+                    "Roczna dywidenda / szt.": annual_div * scale,
+                    "Szac. roczny przychód brutto (PLN)": annual_pln,
+                }
+            )
+        except Exception as exc:
+            logger.warning("Błąd pobierania danych dywidendowych dla %s: %s", t, exc)
+
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    return pd.DataFrame(rows, columns=cols).sort_values(
+        "Szac. roczny przychód brutto (PLN)", ascending=False
+    ).reset_index(drop=True)
+
+
 @st.cache_data(ttl=300)
 def get_valued_portfolio(
     db_name: str = "portfolio.db", include_matured: bool = False
 ) -> pd.DataFrame:
     """
     Jedno źródło prawdy do wyceny portfela w PLN (używane przez Portfel, pasek boczny,
-    Prognozy, Narzędzia i Asystenta AI).
+    Prognozy, Narzędzia i Asystenta AI). Łączy otwarte loty FIFO z tabelą `bonds`.
     """
     expected_cols = [
         "id",
@@ -268,11 +407,13 @@ def get_valued_portfolio(
         "avg_price",
         "timestamp",
         "status",
+        "Konto",
         "Nazwa",
         "Kategoria",
         "Waluta",
         "Obecna Cena",
         "Wartość (PLN)",
+        "Wartość netto (PLN)",
         "Koszt (PLN)",
         "Zysk (PLN)",
         "Zysk (%)",
@@ -280,117 +421,180 @@ def get_valued_portfolio(
         "Kurs obecny FX",
         "is_matured",
         "wycena_ok",
+        "source",
     ]
 
     db = PortfolioDB(db_name)
     raw_df = db.get_portfolio(include_matured=include_matured)
-    if raw_df.empty:
+    bonds_df = db.get_bonds(include_inactive=include_matured)
+    if raw_df.empty and bonds_df.empty:
         return pd.DataFrame(columns=expected_cols)
 
-    equity_tickers = tuple(
-        sorted({str(t) for t in raw_df["ticker"].dropna() if not str(t).startswith("#")})
-    )
-    batch_prices = get_batch_prices(equity_tickers)
+    forecast_cpi, forecast_nbp = get_macro_assumptions(db_name)
 
     rows = []
-    for _, row in raw_df.iterrows():
-        t = str(row["ticker"])
-        qty = float(row["quantity"])
-        avg_price = float(row["avg_price"])
-        timestamp = row.get("timestamp")
-        stored_currency = row.get("currency")
-        stored_fx = row.get("fx_rate")
-        status = row.get("status", "ACTIVE") or "ACTIVE"
+    if not raw_df.empty:
+        # Uzupełniamy walutę i historyczny kurs FX dla wierszy przed wyliczeniem otwartych lotów FIFO
+        enriched_df = raw_df.copy()
+        resolved_currencies = []
+        resolved_fx = []
+        for _, row in enriched_df.iterrows():
+            t = str(row["ticker"])
+            avg_price = float(row["avg_price"])
+            timestamp = row.get("timestamp")
+            stored_currency = row.get("currency")
+            stored_fx = row.get("fx_rate")
 
-        cat = assign_category(t)
-        name = format_asset_name(t)
-        is_matured = False
-        wycena_ok = True
-
-        try:
             if t.startswith("#OBLIGACJE"):
-                market_currency = "PLN"
+                buy_currency = "PLN"
                 fx_buy = 1.0
-                fx_now = 1.0
-                cost_pln = avg_price * qty
-                val_pln, _, is_matured = calculate_bond_value(t, cost_pln, timestamp)
-                cur_price = (val_pln / qty) if qty > 0 else 0.0
-            else:
-                market_currency, price_scale = get_ticker_currency(t)
-                raw_last = batch_prices.get(t)
-                if raw_last is None or raw_last <= 0:
-                    try:
-                        fi_price = yf.Ticker(t).fast_info.last_price
-                        raw_last = float(fi_price) if fi_price and fi_price > 0 else None
-                    except Exception:
-                        raw_last = None
-
-                if raw_last is not None and raw_last > 0:
-                    cur_price = float(raw_last) * price_scale
-                else:
-                    cur_price = avg_price
-                    wycena_ok = False
-
-                fx_now = get_exchange_rate(market_currency, "PLN")
-                val_pln = qty * cur_price * fx_now
-
-                if pd.notna(stored_currency) and str(stored_currency).strip():
-                    buy_currency = str(stored_currency).strip().upper()
-                elif t == "GC=F" and avg_price > 6000:
-                    # Zgodność wsteczna dla starszych wpisów złota w PLN/oz bez zapisanej waluty
-                    buy_currency = "PLN"
-                else:
-                    buy_currency = market_currency
-
+            elif pd.notna(stored_currency) and str(stored_currency).strip():
+                buy_currency = str(stored_currency).strip().upper()
                 if buy_currency == "PLN":
                     fx_buy = 1.0
-                    cost_pln = avg_price * qty
+                elif pd.notna(stored_fx) and float(stored_fx) > 0:
+                    fx_buy = float(stored_fx)
                 else:
-                    if pd.notna(stored_fx) and float(stored_fx) > 0:
-                        fx_buy = float(stored_fx)
+                    purchase_date = pd.to_datetime(timestamp).date() if pd.notna(timestamp) else None
+                    fx_buy = get_exchange_rate(buy_currency, "PLN", purchase_date)
+            elif t == "GC=F" and avg_price > 6000:
+                buy_currency = "PLN"
+                fx_buy = 1.0
+            else:
+                buy_currency, _ = get_ticker_currency(t)
+                if buy_currency == "PLN":
+                    fx_buy = 1.0
+                elif pd.notna(stored_fx) and float(stored_fx) > 0:
+                    fx_buy = float(stored_fx)
+                else:
+                    purchase_date = pd.to_datetime(timestamp).date() if pd.notna(timestamp) else None
+                    fx_buy = get_exchange_rate(buy_currency, "PLN", purchase_date)
+
+            resolved_currencies.append(buy_currency)
+            resolved_fx.append(fx_buy)
+
+        enriched_df["currency"] = resolved_currencies
+        enriched_df["fx_to_pln"] = resolved_fx
+
+        fifo_res = calculate_fifo_lots_and_realized(enriched_df)
+        open_lots = fifo_res["open_lots"]
+
+        equity_tickers = tuple(
+            sorted({str(lot["ticker"]) for lot in open_lots if not str(lot["ticker"]).startswith("#")})
+        )
+        batch_prices = get_batch_prices(equity_tickers)
+
+        for lot in open_lots:
+            t = str(lot["ticker"])
+            qty = float(lot["quantity"])
+            avg_price = float(lot["avg_price"])
+            timestamp = lot.get("timestamp")
+            account = str(lot.get("account") or "XTB")
+            cost_pln = float(lot["cost_pln"])
+            fx_buy = float(lot["fx_rate"])
+
+            cat = assign_category(t)
+            name = format_asset_name(t)
+            is_matured = False
+            wycena_ok = True
+
+            try:
+                if t.startswith("#OBLIGACJE"):
+                    market_currency = "PLN"
+                    fx_now = 1.0
+                    val_pln, _, is_matured = calculate_bond_value(t, cost_pln, timestamp)
+                    val_net_pln = val_pln
+                    cur_price = (val_pln / qty) if qty > 0 else 0.0
+                else:
+                    market_currency, price_scale = get_ticker_currency(t)
+                    raw_last = batch_prices.get(t)
+                    if raw_last is None or raw_last <= 0:
+                        try:
+                            fi_price = yf.Ticker(t).fast_info.last_price
+                            raw_last = float(fi_price) if fi_price and fi_price > 0 else None
+                        except Exception:
+                            raw_last = None
+
+                    if raw_last is not None and raw_last > 0:
+                        cur_price = float(raw_last) * price_scale
                     else:
-                        purchase_date = (
-                            pd.to_datetime(timestamp).date()
-                            if pd.notna(timestamp)
-                            else None
-                        )
-                        fx_buy = get_exchange_rate(buy_currency, "PLN", purchase_date)
-                    cost_pln = avg_price * qty * fx_buy
+                        cur_price = avg_price
+                        wycena_ok = False
 
-            profit_pln = val_pln - cost_pln
-            profit_pct = (profit_pln / cost_pln * 100.0) if cost_pln > 0 else 0.0
-        except Exception as exc:
-            logger.warning("Błąd wyceny pozycji %s (ID %s): %s", t, row.get("id"), exc)
-            market_currency = infer_currency_from_ticker(t)
-            cur_price = 0.0
-            val_pln = 0.0
-            cost_pln = avg_price * qty
-            profit_pln = val_pln - cost_pln
-            profit_pct = (profit_pln / cost_pln * 100.0) if cost_pln > 0 else 0.0
-            fx_buy = 1.0
-            fx_now = 1.0
-            wycena_ok = False
+                    fx_now = get_exchange_rate(market_currency, "PLN")
+                    val_pln = qty * cur_price * fx_now
+                    val_net_pln = val_pln
 
+                profit_pln = val_pln - cost_pln
+                profit_pct = (profit_pln / cost_pln * 100.0) if cost_pln > 0 else 0.0
+            except Exception as exc:
+                logger.warning("Błąd wyceny pozycji %s (ID %s): %s", t, lot.get("id"), exc)
+                market_currency = infer_currency_from_ticker(t)
+                cur_price = 0.0
+                val_pln = 0.0
+                val_net_pln = 0.0
+                profit_pln = val_pln - cost_pln
+                profit_pct = (profit_pln / cost_pln * 100.0) if cost_pln > 0 else 0.0
+                fx_now = 1.0
+                wycena_ok = False
+
+            rows.append(
+                {
+                    "id": lot["id"],
+                    "ticker": t,
+                    "quantity": qty,
+                    "avg_price": avg_price,
+                    "timestamp": timestamp,
+                    "status": "ACTIVE",
+                    "Konto": account,
+                    "Nazwa": name,
+                    "Kategoria": cat,
+                    "Waluta": market_currency,
+                    "Obecna Cena": cur_price,
+                    "Wartość (PLN)": val_pln,
+                    "Wartość netto (PLN)": val_net_pln,
+                    "Koszt (PLN)": cost_pln,
+                    "Zysk (PLN)": profit_pln,
+                    "Zysk (%)": profit_pct,
+                    "Kurs zakupu FX": fx_buy,
+                    "Kurs obecny FX": fx_now,
+                    "is_matured": is_matured,
+                    "wycena_ok": wycena_ok,
+                    "source": "portfolio",
+                }
+            )
+
+    for _, bond in bonds_df.iterrows():
+        bond_dict = bond.to_dict()
+        ev = evaluate_bond(
+            bond_dict,
+            forecast_cpi=forecast_cpi,
+            forecast_nbp=forecast_nbp,
+        )
+        units = float(bond_dict["units"])
         rows.append(
             {
-                "id": row["id"],
-                "ticker": t,
-                "quantity": qty,
-                "avg_price": avg_price,
-                "timestamp": timestamp,
-                "status": status,
-                "Nazwa": name,
-                "Kategoria": cat,
-                "Waluta": market_currency,
-                "Obecna Cena": cur_price,
-                "Wartość (PLN)": val_pln,
-                "Koszt (PLN)": cost_pln,
-                "Zysk (PLN)": profit_pln,
-                "Zysk (%)": profit_pct,
-                "Kurs zakupu FX": fx_buy,
-                "Kurs obecny FX": fx_now,
-                "is_matured": is_matured,
-                "wycena_ok": wycena_ok,
+                "id": bond_dict["id"],
+                "ticker": f"#BOND:{bond_dict['series']}",
+                "quantity": units,
+                "avg_price": 100.0,
+                "timestamp": bond_dict["purchase_date"],
+                "status": bond_dict.get("status", "ACTIVE") or "ACTIVE",
+                "Konto": "Obligacje",
+                "Nazwa": f"Obligacje {bond_dict['series']} ({bond_dict['bond_type']})",
+                "Kategoria": "🏦 Obligacje / Bezpieczne",
+                "Waluta": "PLN",
+                "Obecna Cena": (ev["gross_value"] / units) if units > 0 else 0.0,
+                "Wartość (PLN)": ev["gross_value"],
+                "Wartość netto (PLN)": ev["total_net_value"],
+                "Koszt (PLN)": ev["nominal"],
+                "Zysk (PLN)": ev["gross_profit"],
+                "Zysk (%)": ev["gross_profit_pct"],
+                "Kurs zakupu FX": 1.0,
+                "Kurs obecny FX": 1.0,
+                "is_matured": ev["is_matured"],
+                "wycena_ok": True,
+                "source": "bonds",
             }
         )
 
@@ -429,10 +633,15 @@ def get_market_indices_snapshot() -> list[dict]:
 
 
 @st.cache_data(ttl=600)
-def get_portfolio_history_6m(equities_tuple: tuple, bonds_tuple: tuple) -> pd.Series:
+def get_portfolio_history_6m(
+    equities_tuple: tuple,
+    bonds_tuple: tuple,
+    forecast_cpi: float = DEFAULT_FORECAST_CPI,
+    forecast_nbp: float = DEFAULT_FORECAST_NBP,
+) -> pd.Series:
     """
     Oblicza 6-miesięczną historię wartości obecnego składu portfela w PLN
-    przy użyciu jednego zapytania zbiorczego dla akcji/ETF/krypto.
+    przy użyciu jednego zapytania zbiorczego dla akcji/ETF/krypto oraz silnika obligacji.
     """
     end_date = datetime.now()
     start_date = end_date - timedelta(days=180)
@@ -472,12 +681,35 @@ def get_portfolio_history_6m(equities_tuple: tuple, bonds_tuple: tuple) -> pd.Se
     else:
         date_index = pd.date_range(start=start_date.date(), end=end_date.date(), freq="D")
 
-    for idx, (bond_ticker, cost_pln, timestamp_iso) in enumerate(bonds_tuple):
+    for idx, bond_item in enumerate(bonds_tuple):
         bond_values = []
-        for d in date_index:
-            d_naive = d.to_pydatetime().replace(tzinfo=None)
-            val, _, _ = calculate_bond_value(bond_ticker, float(cost_pln), timestamp_iso, as_of_date=d_naive)
-            bond_values.append(val)
+        if len(bond_item) >= 8:
+            series, btype, units, purchase_date, maturity_date, first_rate, margin, early_fee = bond_item[:8]
+            bond_dict = {
+                "series": series,
+                "bond_type": btype,
+                "units": units,
+                "purchase_date": purchase_date,
+                "maturity_date": maturity_date,
+                "first_rate": first_rate,
+                "margin": margin,
+                "early_redemption_fee": early_fee,
+            }
+            for d in date_index:
+                d_date = d.to_pydatetime().date()
+                val = evaluate_bond(
+                    bond_dict,
+                    as_of_date=d_date,
+                    forecast_cpi=forecast_cpi,
+                    forecast_nbp=forecast_nbp,
+                )["gross_value"]
+                bond_values.append(val)
+        else:
+            bond_ticker, cost_pln, timestamp_iso = bond_item
+            for d in date_index:
+                d_naive = d.to_pydatetime().replace(tzinfo=None)
+                val, _, _ = calculate_bond_value(bond_ticker, float(cost_pln), timestamp_iso, as_of_date=d_naive)
+                bond_values.append(val)
         history_series.append(pd.Series(bond_values, index=date_index, name=f"BOND_{idx}"))
 
     if not history_series:
@@ -487,6 +719,98 @@ def get_portfolio_history_6m(equities_tuple: tuple, bonds_tuple: tuple) -> pd.Se
     return final_df.sum(axis=1)
 
 
+@st.cache_data(ttl=600)
+def get_historical_prices_in_pln(tickers_tuple: tuple, start_date_iso: str) -> pd.DataFrame:
+    """
+    Pobiera dzienne ceny zamknięcia dla listy tickerów oraz historyczne kursy FX,
+    zwracając spójną macierz cen w PLN dla każdego dnia kalendarzowego od `start_date_iso`.
+    """
+    unique_tickers = tuple(
+        dict.fromkeys([str(t) for t in tickers_tuple if t and not str(t).startswith("#")])
+    )
+    if not unique_tickers:
+        return pd.DataFrame()
+
+    start_dt = pd.to_datetime(start_date_iso).date()
+    end_dt = datetime.now().date()
+    if start_dt > end_dt:
+        start_dt = end_dt
+    date_index = pd.date_range(start=start_dt, end=end_dt, freq="D")
+
+    fetch_start = start_dt - timedelta(days=7)
+    close_df = pd.DataFrame(index=date_index)
+
+    try:
+        raw = yf.download(list(unique_tickers), start=fetch_start, progress=False)
+        if raw is not None and not raw.empty:
+            if isinstance(raw.columns, pd.MultiIndex):
+                lvl0 = raw.columns.get_level_values(0)
+                price_col = "Close" if "Close" in lvl0 else "Adj Close"
+                raw_close = raw[price_col] if price_col in lvl0 else pd.DataFrame()
+            else:
+                price_col = "Close" if "Close" in raw.columns else "Adj Close"
+                raw_close = (
+                    raw[[price_col]].rename(columns={price_col: unique_tickers[0]})
+                    if price_col in raw.columns
+                    else pd.DataFrame()
+                )
+            if not raw_close.empty:
+                raw_close.index = pd.to_datetime(raw_close.index).tz_localize(None)
+                raw_close = raw_close.sort_index()
+                for t in unique_tickers:
+                    if t in raw_close.columns:
+                        s = raw_close[t].dropna()
+                        if not s.empty:
+                            close_df[t] = s.reindex(date_index).ffill().bfill()
+    except Exception as exc:
+        logger.warning("Błąd zbiorczego pobierania historii cen: %s", exc)
+
+    if close_df.empty:
+        return close_df
+
+    # Pobieramy historyczne kursy FX jednym zapytaniem zbiorczym
+    ticker_meta = {t: get_ticker_currency(t) for t in close_df.columns}
+    foreign_currs = sorted({curr for curr, _ in ticker_meta.values() if curr != "PLN"})
+    fx_series_map: dict[str, pd.Series] = {}
+
+    if foreign_currs:
+        fx_pairs = [f"{c}PLN=X" for c in foreign_currs]
+        try:
+            fx_raw = yf.download(fx_pairs, start=fetch_start, progress=False)
+            if fx_raw is not None and not fx_raw.empty:
+                if isinstance(fx_raw.columns, pd.MultiIndex):
+                    fx_close = fx_raw["Close"] if "Close" in fx_raw.columns.get_level_values(0) else pd.DataFrame()
+                else:
+                    fx_close = (
+                        fx_raw[["Close"]].rename(columns={"Close": fx_pairs[0]})
+                        if "Close" in fx_raw.columns
+                        else pd.DataFrame()
+                    )
+                if not fx_close.empty:
+                    fx_close.index = pd.to_datetime(fx_close.index).tz_localize(None)
+                    fx_close = fx_close.sort_index()
+                    for curr, pair in zip(foreign_currs, fx_pairs):
+                        if pair in fx_close.columns:
+                            s = fx_close[pair].dropna()
+                            if not s.empty:
+                                fx_series_map[curr] = s.reindex(date_index).ffill().bfill()
+        except Exception as exc:
+            logger.warning("Błąd zbiorczego pobierania historii kursów FX: %s", exc)
+
+    out = pd.DataFrame(index=date_index)
+    for t in close_df.columns:
+        curr, scale = ticker_meta[t]
+        if curr == "PLN":
+            out[t] = close_df[t] * scale
+        elif curr in fx_series_map:
+            out[t] = close_df[t] * scale * fx_series_map[curr]
+        else:
+            fallback_fx = get_exchange_rate(curr, "PLN")
+            out[t] = close_df[t] * scale * fallback_fx
+
+    return out
+
+
 def clear_portfolio_caches():
     """Czyści cache wyceny portfela po dodaniu, edycji lub usunięciu pozycji."""
     for fn in (
@@ -494,6 +818,8 @@ def clear_portfolio_caches():
         get_portfolio_snapshot,
         get_batch_prices,
         get_portfolio_history_6m,
+        get_historical_prices_in_pln,
+        get_portfolio_dividends_calendar,
     ):
         try:
             fn.clear()
@@ -519,15 +845,22 @@ def render_sidebar_profile():
     )
 
     with st.sidebar.container(border=True):
+        snapshot = None
+        snap_error = None
         with st.spinner("Aktualizowanie..."):
             try:
-                total_value, profit = get_portfolio_snapshot()
-                st.metric(
-                    label="Twój Majątek (PLN)",
-                    value=f"{total_value:,.0f} zł",
-                    delta=f"{profit:+,.0f} zł (Całkowity)",
-                )
+                snapshot = get_portfolio_snapshot()
             except Exception as e:
-                st.metric("Twój Majątek", "Błąd", str(e))
+                snap_error = str(e)
+
+        if snap_error:
+            st.metric("Twój Majątek", "Błąd", snap_error)
+        elif snapshot is not None:
+            total_value, profit = snapshot
+            st.metric(
+                label="Twój Majątek (PLN)",
+                value=f"{total_value:,.0f} zł",
+                delta=f"{profit:+,.0f} zł (Całkowity)",
+            )
 
     st.sidebar.markdown("---")

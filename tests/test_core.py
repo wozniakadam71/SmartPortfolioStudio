@@ -131,6 +131,19 @@ class TestDatabaseAndMigration(unittest.TestCase):
             self.assertEqual(len(db.get_portfolio(include_matured=False)), 1)
             self.assertEqual(len(db.get_portfolio(include_matured=True)), 2)
 
+    def test_update_position(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "update.db")
+            db = PortfolioDB(db_path)
+            db.add_position("MSFT", 1.0, 300.0, timestamp="2024-01-10 12:00:00", currency="USD", fx_rate=4.0)
+            pos_id = int(db.get_portfolio().iloc[0]["id"])
+
+            db.update_position(pos_id, 3.5, 410.25, "2025-05-20 12:00:00")
+            updated = db.get_portfolio().iloc[0]
+            self.assertAlmostEqual(float(updated["quantity"]), 3.5)
+            self.assertAlmostEqual(float(updated["avg_price"]), 410.25)
+            self.assertEqual(str(updated["timestamp"]), "2025-05-20 12:00:00")
+
     def test_watchlist_db(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "watchlist.db")

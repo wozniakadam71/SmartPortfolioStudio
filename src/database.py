@@ -2,6 +2,8 @@ from contextlib import contextmanager
 import sqlite3
 import pandas as pd
 
+from src.bonds import parse_legacy_bond_ticker
+
 
 @contextmanager
 def _sqlite_connection(db_name: str):
@@ -37,10 +39,39 @@ class PortfolioDB:
                     timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
                     currency TEXT DEFAULT NULL,
                     fx_rate REAL DEFAULT NULL,
-                    status TEXT DEFAULT 'ACTIVE'
+                    status TEXT DEFAULT 'ACTIVE',
+                    tx_type TEXT DEFAULT 'BUY',
+                    fee REAL DEFAULT 0.0,
+                    tax_withheld REAL DEFAULT 0.0,
+                    account TEXT DEFAULT 'XTB',
+                    notes TEXT DEFAULT ''
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS bonds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    series TEXT NOT NULL,
+                    bond_type TEXT NOT NULL,
+                    units REAL NOT NULL,
+                    purchase_date TEXT NOT NULL,
+                    maturity_date TEXT NOT NULL,
+                    first_rate REAL NOT NULL,
+                    margin REAL DEFAULT 0.0,
+                    early_redemption_fee REAL DEFAULT 0.0,
+                    status TEXT DEFAULT 'ACTIVE',
+                    notes TEXT DEFAULT '',
+                    legacy_portfolio_id INTEGER UNIQUE DEFAULT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 )
             """)
             self._migrate_schema(cursor)
+            self._migrate_legacy_bonds(cursor)
 
     def _migrate_schema(self, cursor):
         """Bezpiecznie dodaje brakujące kolumny do starszych baz bez usuwania danych."""
@@ -52,10 +83,56 @@ class PortfolioDB:
             "currency": "TEXT DEFAULT NULL",
             "fx_rate": "REAL DEFAULT NULL",
             "status": "TEXT DEFAULT 'ACTIVE'",
+            "tx_type": "TEXT DEFAULT 'BUY'",
+            "fee": "REAL DEFAULT 0.0",
+            "tax_withheld": "REAL DEFAULT 0.0",
+            "account": "TEXT DEFAULT 'XTB'",
+            "notes": "TEXT DEFAULT ''",
         }
         for col, col_def in migrations.items():
             if col not in existing_cols:
                 cursor.execute(f"ALTER TABLE portfolio ADD COLUMN {col} {col_def}")
+
+    def _migrate_legacy_bonds(self, cursor):
+        """Jednorazowo i niedestrukcyjnie przenosi stare wpisy `#OBLIGACJE_*` do tabeli `bonds`."""
+        cursor.execute(
+            """
+            SELECT id, ticker, quantity, avg_price, timestamp, COALESCE(status, 'ACTIVE')
+            FROM portfolio
+            WHERE ticker LIKE '#OBLIGACJE%' AND COALESCE(status, 'ACTIVE') != 'MIGRATED'
+            """
+        )
+        legacy_rows = cursor.fetchall()
+        for row_id, ticker, qty, avg_price, timestamp, status in legacy_rows:
+            cost_pln = float(qty) * float(avg_price)
+            parsed = parse_legacy_bond_ticker(ticker, cost_pln, timestamp)
+            target_status = "MATURED" if status == "MATURED" else "ACTIVE"
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO bonds (
+                    series, bond_type, units, purchase_date, maturity_date,
+                    first_rate, margin, early_redemption_fee, status, notes, legacy_portfolio_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    parsed["series"],
+                    parsed["bond_type"],
+                    parsed["units"],
+                    parsed["purchase_date"],
+                    parsed["maturity_date"],
+                    parsed["first_rate"],
+                    parsed["margin"],
+                    parsed["early_redemption_fee"],
+                    target_status,
+                    parsed["notes"],
+                    row_id,
+                ),
+            )
+            cursor.execute(
+                "UPDATE portfolio SET status = 'MIGRATED' WHERE id = ?",
+                (row_id,),
+            )
 
     def add_position(
         self,
@@ -66,31 +143,130 @@ class PortfolioDB:
         currency=None,
         fx_rate=None,
         status="ACTIVE",
+        tx_type="BUY",
+        fee=0.0,
+        tax_withheld=0.0,
+        account="XTB",
+        notes="",
     ):
         with self._connect() as conn:
             cursor = conn.cursor()
             if timestamp is not None:
                 cursor.execute(
                     """
-                    INSERT INTO portfolio (ticker, quantity, avg_price, timestamp, currency, fx_rate, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO portfolio (
+                        ticker, quantity, avg_price, timestamp, currency, fx_rate,
+                        status, tx_type, fee, tax_withheld, account, notes
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (ticker, quantity, price, timestamp, currency, fx_rate, status),
+                    (
+                        ticker,
+                        quantity,
+                        price,
+                        timestamp,
+                        currency,
+                        fx_rate,
+                        status,
+                        str(tx_type or "BUY").upper(),
+                        float(fee or 0.0),
+                        float(tax_withheld or 0.0),
+                        str(account or "XTB"),
+                        notes or "",
+                    ),
                 )
             else:
                 cursor.execute(
                     """
-                    INSERT INTO portfolio (ticker, quantity, avg_price, timestamp, currency, fx_rate, status)
-                    VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?)
+                    INSERT INTO portfolio (
+                        ticker, quantity, avg_price, timestamp, currency, fx_rate,
+                        status, tx_type, fee, tax_withheld, account, notes
+                    )
+                    VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (ticker, quantity, price, currency, fx_rate, status),
+                    (
+                        ticker,
+                        quantity,
+                        price,
+                        currency,
+                        fx_rate,
+                        status,
+                        str(tx_type or "BUY").upper(),
+                        float(fee or 0.0),
+                        float(tax_withheld or 0.0),
+                        str(account or "XTB"),
+                        notes or "",
+                    ),
                 )
 
+    def add_sell(
+        self,
+        ticker,
+        quantity,
+        price,
+        timestamp=None,
+        currency=None,
+        fx_rate=None,
+        fee=0.0,
+        account="XTB",
+        notes="",
+    ):
+        """Rejestruje sprzedaż pozycji rynkowej (rozliczaną metodą FIFO)."""
+        self.add_position(
+            ticker=ticker,
+            quantity=quantity,
+            price=price,
+            timestamp=timestamp,
+            currency=currency,
+            fx_rate=fx_rate,
+            status="ACTIVE",
+            tx_type="SELL",
+            fee=fee,
+            tax_withheld=0.0,
+            account=account,
+            notes=notes,
+        )
+
+    def add_dividend(
+        self,
+        ticker,
+        gross_amount,
+        timestamp=None,
+        currency="USD",
+        fx_rate=None,
+        tax_withheld=0.0,
+        account="XTB",
+        notes="",
+    ):
+        """Rejestruje wypłatę dywidendy (kwota brutto i pobrany podatek u źródła WHT)."""
+        self.add_position(
+            ticker=ticker,
+            quantity=1.0,
+            price=gross_amount,
+            timestamp=timestamp,
+            currency=currency,
+            fx_rate=fx_rate,
+            status="ACTIVE",
+            tx_type="DIVIDEND",
+            fee=0.0,
+            tax_withheld=tax_withheld,
+            account=account,
+            notes=notes,
+        )
+
     def get_portfolio(self, include_matured: bool = False):
-        where_clause = "" if include_matured else "WHERE COALESCE(status, 'ACTIVE') != 'MATURED'"
+        if include_matured:
+            where_clause = "WHERE COALESCE(status, 'ACTIVE') != 'MIGRATED'"
+        else:
+            where_clause = "WHERE COALESCE(status, 'ACTIVE') NOT IN ('MATURED', 'MIGRATED')"
         query = f"""
             SELECT id, ticker, quantity, avg_price, timestamp, currency, fx_rate,
-                   COALESCE(status, 'ACTIVE') AS status
+                   COALESCE(status, 'ACTIVE') AS status,
+                   COALESCE(tx_type, 'BUY') AS tx_type,
+                   COALESCE(fee, 0.0) AS fee,
+                   COALESCE(tax_withheld, 0.0) AS tax_withheld,
+                   COALESCE(account, 'XTB') AS account,
+                   COALESCE(notes, '') AS notes
             FROM portfolio
             {where_clause}
         """
@@ -124,6 +300,159 @@ class PortfolioDB:
             cursor.execute(
                 "UPDATE portfolio SET timestamp = ? WHERE id = ?",
                 (new_timestamp, position_id),
+            )
+
+    def update_position(
+        self,
+        position_id,
+        quantity,
+        avg_price,
+        timestamp,
+        fee=None,
+        account=None,
+        notes=None,
+    ):
+        """Aktualizuje dane wybranej pozycji/transakcji."""
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            fields = ["quantity = ?", "avg_price = ?", "timestamp = ?"]
+            params = [quantity, avg_price, timestamp]
+            if fee is not None:
+                fields.append("fee = ?")
+                params.append(float(fee))
+            if account is not None:
+                fields.append("account = ?")
+                params.append(str(account))
+            if notes is not None:
+                fields.append("notes = ?")
+                params.append(str(notes))
+            params.append(position_id)
+            cursor.execute(
+                f"UPDATE portfolio SET {', '.join(fields)} WHERE id = ?",
+                tuple(params),
+            )
+
+    # --- OBLIGACJE SKARBOWE ---
+    def add_bond(
+        self,
+        series,
+        bond_type,
+        units,
+        purchase_date,
+        maturity_date,
+        first_rate,
+        margin=0.0,
+        early_redemption_fee=0.0,
+        status="ACTIVE",
+        notes="",
+    ):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO bonds (
+                    series, bond_type, units, purchase_date, maturity_date,
+                    first_rate, margin, early_redemption_fee, status, notes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(series).upper().strip(),
+                    str(bond_type).upper().strip(),
+                    float(units),
+                    str(purchase_date),
+                    str(maturity_date),
+                    float(first_rate),
+                    float(margin),
+                    float(early_redemption_fee),
+                    status,
+                    notes or "",
+                ),
+            )
+
+    def get_bonds(self, include_inactive: bool = False):
+        where_clause = "" if include_inactive else "WHERE COALESCE(status, 'ACTIVE') = 'ACTIVE'"
+        query = f"""
+            SELECT id, series, bond_type, units, purchase_date, maturity_date,
+                   first_rate, margin, early_redemption_fee,
+                   COALESCE(status, 'ACTIVE') AS status, notes, created_at
+            FROM bonds
+            {where_clause}
+            ORDER BY purchase_date DESC, id DESC
+        """
+        with self._connect() as conn:
+            return pd.read_sql(query, conn)
+
+    def update_bond(
+        self,
+        bond_id,
+        series,
+        bond_type,
+        units,
+        purchase_date,
+        maturity_date,
+        first_rate,
+        margin,
+        early_redemption_fee,
+        status="ACTIVE",
+        notes="",
+    ):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                UPDATE bonds
+                SET series = ?, bond_type = ?, units = ?, purchase_date = ?,
+                    maturity_date = ?, first_rate = ?, margin = ?,
+                    early_redemption_fee = ?, status = ?, notes = ?
+                WHERE id = ?
+                """,
+                (
+                    str(series).upper().strip(),
+                    str(bond_type).upper().strip(),
+                    float(units),
+                    str(purchase_date),
+                    str(maturity_date),
+                    float(first_rate),
+                    float(margin),
+                    float(early_redemption_fee),
+                    status,
+                    notes or "",
+                    int(bond_id),
+                ),
+            )
+
+    def mark_bond_status(self, bond_id, status: str):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE bonds SET status = ? WHERE id = ?",
+                (status, int(bond_id)),
+            )
+
+    def delete_bond(self, bond_id):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM bonds WHERE id = ?", (int(bond_id),))
+
+    # --- USTAWIENIA APLIKACJI ---
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT value FROM app_settings WHERE key = ?", (key,))
+            row = cursor.fetchone()
+            return row[0] if row else default
+
+    def set_setting(self, key: str, value: str):
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO app_settings (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, str(value)),
             )
 
 

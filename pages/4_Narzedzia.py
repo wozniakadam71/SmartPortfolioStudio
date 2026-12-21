@@ -1,3 +1,4 @@
+import math
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -11,7 +12,7 @@ from src.data import (
     get_valued_portfolio,
     render_sidebar_profile,
 )
-from src.database import PortfolioDB
+from src.rebalancer import calculate_dca_rebalancing
 
 try:
     from pypfopt import EfficientFrontier, expected_returns, risk_models
@@ -62,25 +63,28 @@ def convert_prices_to_pln(df_prices: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-# --- WSPÓŁDZIELONE DANE ---
-db = PortfolioDB()
-df_portfolio = db.get_portfolio()
+# --- WSPÓŁDZIELONE DANE (TYLKO OTWARTE POZYCJE FIFO) ---
+df_portfolio = get_valued_portfolio()
 
 if df_portfolio.empty:
     st.warning("⚠️ Twój portfel jest pusty. Dodaj aktywa, aby korzystać z narzędzi analitycznych.")
     st.stop()
 
 df_portfolio["ticker"] = df_portfolio["ticker"].astype(str)
-tickers = tuple(sorted({t for t in df_portfolio["ticker"].unique() if not t.startswith("#")}))
-
-if len(tickers) < 2:
-    st.info(
-        "💡 Potrzebujesz co najmniej **2 różnych aktywów giełdowych**, aby móc analizować ich powiązania i optymalizować portfel."
+tickers = tuple(
+    sorted(
+        {
+            t
+            for t in df_portfolio.loc[df_portfolio["quantity"] > 0, "ticker"].unique()
+            if not t.startswith("#")
+        }
     )
-    st.stop()
+)
 
 # --- TWORZENIE ZAKŁADEK ---
-tab1, tab2 = st.tabs(["🔗 Mapa Korelacji", "🧠 Optymalizator (Algorytm Markowitza)"])
+tab1, tab2, tab3 = st.tabs(
+    ["🔗 Mapa Korelacji", "🧠 Optymalizator (Markowitz)", "⚖️ Rebalancing (DCA)"]
+)
 
 # ==========================================
 # ZAKŁADKA 1: KORELACJE
@@ -88,44 +92,53 @@ tab1, tab2 = st.tabs(["🔗 Mapa Korelacji", "🧠 Optymalizator (Algorytm Marko
 with tab1:
     st.markdown("#### Powiązania między Twoimi aktywami")
 
-    with st.container(border=True):
-        col_info, col_legend = st.columns([1, 2])
-        with col_info:
-            st.write("**Badane pozycje:**")
-            st.caption(", ".join(tickers))
-        with col_legend:
-            st.markdown("""
-            **Jak to czytać?**
-            🟥 **Blisko 1.0:** Rosną i spadają razem (słaba dywersyfikacja).
-            ⬜ **Ok. 0.0:** Żyją własnym życiem.
-            🟦 **Blisko -1.0:** Odwrotność (świetny stabilizator).
-            """)
+    if len(tickers) < 2:
+        st.info(
+            "💡 Potrzebujesz co najmniej **2 różnych aktywów giełdowych**, aby analizować ich korelację."
+        )
+    else:
+        with st.container(border=True):
+            col_info, col_legend = st.columns([1, 2])
+            with col_info:
+                st.write("**Badane pozycje:**")
+                st.caption(", ".join(tickers))
+            with col_legend:
+                st.markdown("""
+                **Jak to czytać?**
+                🟥 **Blisko 1.0:** Rosną i spadają razem (słaba dywersyfikacja).
+                ⬜ **Ok. 0.0:** Żyją własnym życiem.
+                🟦 **Blisko -1.0:** Odwrotność (świetny stabilizator).
+                """)
 
-    with st.spinner("Rysuję mapę korelacji..."):
-        try:
-            df_prices_corr = get_close_prices_history(tickers, days_back=365)
-            df_prices_corr = df_prices_corr.dropna(axis=1, how="all").ffill().dropna()
+        df_prices_corr = pd.DataFrame()
+        corr_err = None
+        with st.spinner("Rysuję mapę korelacji..."):
+            try:
+                raw_corr = get_close_prices_history(tickers, days_back=365)
+                df_prices_corr = raw_corr.dropna(axis=1, how="all").ffill().dropna()
+            except Exception as e:
+                corr_err = str(e)
 
-            if df_prices_corr.shape[1] < 2:
-                st.error("Brak wystarczających danych historycznych.")
-            else:
-                returns = df_prices_corr.pct_change().dropna()
-                corr_matrix = returns.corr()
+        if corr_err:
+            st.error(f"Błąd analizy: {corr_err}")
+        elif df_prices_corr.shape[1] < 2:
+            st.error("Brak wystarczających danych historycznych.")
+        else:
+            returns = df_prices_corr.pct_change().dropna()
+            corr_matrix = returns.corr()
 
-                with st.container(border=True):
-                    fig_corr = px.imshow(
-                        corr_matrix,
-                        text_auto=".2f",
-                        aspect="auto",
-                        color_continuous_scale="RdBu_r",
-                        zmin=-1,
-                        zmax=1,
-                        labels=dict(color="Korelacja"),
-                    )
-                    fig_corr.update_layout(height=600, margin=dict(t=30, b=30, l=30, r=30))
-                    st.plotly_chart(fig_corr, use_container_width=True, key="heatmap_corr", theme="streamlit")
-        except Exception as e:
-            st.error(f"Błąd analizy: {e}")
+            with st.container(border=True):
+                fig_corr = px.imshow(
+                    corr_matrix,
+                    text_auto=".2f",
+                    aspect="auto",
+                    color_continuous_scale="RdBu_r",
+                    zmin=-1,
+                    zmax=1,
+                    labels=dict(color="Korelacja"),
+                )
+                fig_corr.update_layout(height=600, margin=dict(t=30, b=30, l=30, r=30))
+                st.plotly_chart(fig_corr, use_container_width=True, key="heatmap_corr", theme="streamlit")
 
 # ==========================================
 # ZAKŁADKA 2: OPTYMALIZATOR
@@ -133,25 +146,74 @@ with tab1:
 with tab2:
     st.markdown("#### Poszukiwanie Portfela Idealnego (Max Sharpe Ratio, w PLN)")
 
-    with st.spinner("Przeliczanie wariancji, kowariancji i granic efektywności... 🤖"):
-        try:
-            df_prices_opt = get_close_prices_history(tickers, days_back=365 * 2)
-            df_prices_opt = df_prices_opt.dropna(axis=1, how="all").ffill().dropna()
+    if len(tickers) < 2:
+        st.info(
+            "💡 Potrzebujesz co najmniej **2 różnych aktywów giełdowych**, aby uruchomić optymalizator Markowitza."
+        )
+    else:
+        df_prices_opt = pd.DataFrame()
+        opt_fetch_err = None
+        with st.spinner("Pobieram dane historyczne do optymalizacji... 🤖"):
+            try:
+                raw_opt = get_close_prices_history(tickers, days_back=365 * 2)
+                df_prices_opt = raw_opt.dropna(axis=1, how="all").ffill().dropna()
+            except Exception as e:
+                opt_fetch_err = str(e)
 
-            if df_prices_opt.empty or df_prices_opt.shape[1] < 2:
-                st.error("Za mało płynnych danych historycznych do analizy algorytmem.")
-            else:
+        if opt_fetch_err:
+            st.error(f"Wystąpił błąd obliczeń: {opt_fetch_err}")
+        elif df_prices_opt.empty or df_prices_opt.shape[1] < 2:
+            st.error("Za mało płynnych danych historycznych do analizy algorytmem.")
+        else:
+            try:
                 df_prices_pln = convert_prices_to_pln(df_prices_opt)
+                n_assets = df_prices_pln.shape[1]
+                min_max_w = min(100, math.ceil(100 / n_assets))
 
-                # Matematyka Markowitza (spójna waluta PLN)
+                with st.container(border=True):
+                    ctrl_col1, ctrl_col2 = st.columns([1, 1])
+                    with ctrl_col1:
+                        opt_mode = st.radio(
+                            "Cel optymalizacji:",
+                            ["Max Sharpe (Zysk / Ryzyko)", "Min Volatility (Minimalne Ryzyko)"],
+                            horizontal=True,
+                            key="opt_mode",
+                        )
+                    with ctrl_col2:
+                        if n_assets >= 3:
+                            max_weight_pct = st.slider(
+                                "Maksymalna waga 1 aktywa (%)",
+                                min_value=min_max_w,
+                                max_value=100,
+                                value=max(40, min_max_w),
+                                step=5,
+                                key="opt_max_w",
+                                help="Zapobiega koncentracji całego portfela w 1–2 aktywach.",
+                            )
+                        else:
+                            max_weight_pct = 100
+                            st.caption("ℹ️ Limit wagi poniżej 100% wymaga co najmniej 3 aktywów w portfelu.")
+
                 mu = expected_returns.mean_historical_return(df_prices_pln)
                 S = risk_models.sample_cov(df_prices_pln)
-                ef = EfficientFrontier(mu, S)
-                ef.max_sharpe()
+                ef = EfficientFrontier(mu, S, weight_bounds=(0.0, max_weight_pct / 100.0))
+
+                if opt_mode.startswith("Max Sharpe"):
+                    try:
+                        ef.max_sharpe()
+                    except ValueError:
+                        st.warning(
+                            "⚠️ Żadne aktywo nie przekroczyło stopy wolnej od ryzyka w badanym okresie — "
+                            "wyświetlam portfel o minimalnym ryzyku (Min Volatility)."
+                        )
+                        ef = EfficientFrontier(mu, S, weight_bounds=(0.0, max_weight_pct / 100.0))
+                        ef.min_volatility()
+                else:
+                    ef.min_volatility()
+
                 cleaned_weights = ef.clean_weights()
                 perf = ef.portfolio_performance(verbose=False)
 
-                # --- WYNIKI: KAFELKI ---
                 st.markdown("##### 🏆 Metryki dla wariantu optymalnego")
                 k1, k2, k3 = st.columns(3)
                 with k1:
@@ -169,8 +231,6 @@ with tab2:
                         )
 
                 st.markdown("---")
-
-                # --- WYNIKI: WYKRESY ---
                 c1, c2 = st.columns(2)
 
                 with c1:
@@ -186,8 +246,7 @@ with tab2:
                     with st.container(border=True):
                         st.markdown("##### 🆚 Twój Skład (PLN) vs Model Idealny")
 
-                        valued_df = get_valued_portfolio()
-                        equity_valued = valued_df[~valued_df["ticker"].str.startswith("#")]
+                        equity_valued = df_portfolio[~df_portfolio["ticker"].str.startswith("#")]
                         my_weights_pln = (
                             equity_valued.groupby("ticker")["Wartość (PLN)"].sum().to_dict()
                             if not equity_valued.empty
@@ -212,6 +271,101 @@ with tab2:
                             st.plotly_chart(fig_bar, use_container_width=True, key="opt_bar", theme="streamlit")
                         else:
                             st.info("Kup aktywa do portfela, by zobaczyć porównanie.")
+            except Exception as e:
+                st.error(f"Wystąpił błąd obliczeń: {e}")
 
-        except Exception as e:
-            st.error(f"Wystąpił błąd obliczeń: {e}")
+# ==========================================
+# ZAKŁADKA 3: REBALANCING (DCA)
+# ==========================================
+with tab3:
+    st.markdown("#### ⚖️ Kalkulator Rebalancingu — Same Dokupy (DCA)")
+    st.caption(
+        "Podaj kwotę nowej wpłaty oraz docelowe udziały procentowe. Kalkulator podzieli wpłatę "
+        "wyłącznie na niedoważone pozycje — bez sprzedaży i bez podatku Belki."
+    )
+
+    with st.container(border=True):
+        rc1, rc2 = st.columns([1, 1])
+        with rc1:
+            rebal_scope = st.radio(
+                "Poziom rebalancingu:",
+                ["Klasy aktywów", "Poszczególne aktywa"],
+                horizontal=True,
+                key="rebal_scope",
+            )
+        with rc2:
+            contribution_pln = st.number_input(
+                "Kwota nowej wpłaty do podziału (PLN):",
+                min_value=0.0,
+                value=2000.0,
+                step=100.0,
+                key="rebal_contrib",
+            )
+
+    group_col = "Kategoria" if rebal_scope == "Klasy aktywów" else "Nazwa"
+    current_series = df_portfolio.groupby(group_col)["Wartość (PLN)"].sum().sort_values(ascending=False)
+    current_values_pln = {str(k): float(v) for k, v in current_series.items()}
+    total_curr = sum(current_values_pln.values())
+
+    st.markdown("##### 🎯 Docelowe wagi (%)")
+    items = list(current_values_pln.keys())
+    n_cols = min(4, max(1, len(items)))
+    w_cols = st.columns(n_cols)
+    target_weights: dict[str, float] = {}
+
+    for idx, name in enumerate(items):
+        default_pct = round((current_values_pln[name] / total_curr) * 100.0, 1) if total_curr > 0 else round(100.0 / len(items), 1)
+        with w_cols[idx % n_cols]:
+            target_weights[name] = st.number_input(
+                label=name,
+                min_value=0.0,
+                max_value=100.0,
+                value=float(default_pct),
+                step=1.0,
+                format="%.1f",
+                key=f"rebal_w_{rebal_scope}_{name}",
+            )
+
+    sum_weights = sum(target_weights.values())
+    if abs(sum_weights - 100.0) < 0.5:
+        st.success(f"✅ Suma wag docelowych: **{sum_weights:.1f}%**")
+    else:
+        st.warning(
+            f"⚠️ Suma wag wynosi **{sum_weights:.1f}%** — kalkulator automatycznie przeskaluje proporcje do **100%**."
+        )
+
+    rebal_df = calculate_dca_rebalancing(current_values_pln, target_weights, contribution_pln)
+
+    st.markdown("##### 💡 Sugerowany podział wpłaty")
+    st.dataframe(
+        rebal_df.style.format(
+            {
+                "Obecnie (PLN)": "{:,.2f} zł",
+                "Obecnie (%)": "{:.1f}%",
+                "Cel (%)": "{:.1f}%",
+                "Odchylenie (pkt %)": "{:+.1f} pkt %",
+                "Do dokupienia (PLN)": "{:,.2f} zł",
+                "Po wpłacie (%)": "{:.1f}%",
+            }
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    chart_df = rebal_df.set_index("Pozycja")[["Obecnie (%)", "Po wpłacie (%)", "Cel (%)"]]
+    fig_rebal = px.bar(
+        chart_df,
+        barmode="group",
+        labels={"value": "Udział (%)", "variable": "Wariant"},
+    )
+    fig_rebal.update_layout(
+        height=360,
+        margin=dict(l=20, r=20, t=20, b=20),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    st.plotly_chart(
+        fig_rebal,
+        use_container_width=True,
+        key=f"rebal_bar_{rebal_scope}",
+        theme="streamlit",
+    )

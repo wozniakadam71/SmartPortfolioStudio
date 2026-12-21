@@ -1,28 +1,31 @@
 # Smart Portfolio Studio
 
-Aplikacja webowa do analizy fundamentalnej, technicznej oraz zarządzania prywatnym portfelem inwestycyjnym, stworzona w języku Python (Streamlit).
+Aplikacja webowa do analizy fundamentalnej i technicznej oraz kompleksowego zarządzania prywatnym portfelem inwestycyjnym (akcje, ETF-y, krypto, złoto i polskie obligacje skarbowe), stworzona w języku Python (**Streamlit**).
 
 ## Autor
 **Adam Woźniak**
 
 ## Moduły
-1. **Start** (`0_Start.py`) — Puls rynku na żywo (S&P 500, DAX, Bitcoin, Złoto) i nawigacja.
-2. **Analiza** (`pages/1_Analiza.py`) — Wykresy świecowe, wskaźniki (RSI Wildera, MACD, EMA), fundamenty, radar fundamentalny, metryki ryzyka (Sharpe Ratio, Max Drawdown), benchmark oraz symulator *Kup i Trzymaj*.
-3. **Portfel** (`pages/2_Portfel.py`) — Rejestr inwestycji z obsługą walut, obligacji skarbowych (z archiwizacją po wykupie), złota fizycznego, koszyków ETF oraz importu z XTB CSV.
-4. **Prognozy** (`pages/3_Prognozy.py`) — Kalkulator procentu składanego (*Rentier*) i symulator *Monte Carlo*.
-5. **Narzędzia** (`pages/4_Narzedzia.py`) — Mapa korelacji oraz optymalizator portfela (*Markowitz Max Sharpe* w PLN).
-6. **Historia** (`pages/5_Historia.py`) — Dziennik wszystkich transakcji i wpłat (włącznie z archiwalnymi obligacjami).
-7. **Asystent AI** (`pages/6_AsystentAI.py`) — Czat z analitykiem Google Gemini z bieżącym kontekstem portfela.
+1. **Dashboard Startowy (`0_Start.py`)** — Puls rynku na żywo (S&P 500, DAX, Bitcoin, Złoto), KPI portfela (brutto i netto), wykres alokacji wg klas aktywów, najbliższe zdarzenia obligacyjne oraz ostatnie operacje.
+2. **Analiza (`pages/1_Analiza.py`)** — Wykresy świecowe, wskaźniki (RSI Wildera, MACD, EMA), panel sygnałów technicznych, fundamenty, radar fundamentalny, metryki ryzyka (Sharpe Ratio, Max Drawdown), benchmark oraz symulator *Kup i Trzymaj*.
+3. **Portfel (`pages/2_Portfel.py`)**:
+   * **Przegląd Portfela:** obsługa zakupów (`BUY`), sprzedaży (`SELL`), dywidend (`DIVIDEND`), złota w gramach, koszyków ETF oraz importu XTB CSV; **prawdziwa krzywa kapitału** od pierwszej transakcji z **XIRR**, **TWR**, **Max Drawdown** i benchmarkiem **PME** w PLN.
+   * **Obligacje Skarbowe:** pełny silnik dla `OTS`, `ROR`, `DOR`, `TOS`, `COI`, `EDO` — indeksacja CPI/NBP + marża, podłoga deflacyjna 0%, kapitalizacja vs wypłaty okresowe, opłata za wcześniejszy wykup (bez naruszania nominału), 19% podatek Belki, wycena *„na rękę dziś”*, kalendarz zdarzeń i harmonogram okresów.
+4. **Prognozy (`pages/3_Prognozy.py`)** — Kalkulator procentu składanego (*Rentier*) i symulator *Monte Carlo*.
+5. **Narzędzia (`pages/4_Narzedzia.py`)** — Mapa korelacji, optymalizator portfela (*Markowitz Max Sharpe / Min Volatility* w PLN z limitem wagi) oraz **Rebalancing (DCA)** metodą samych dokupów.
+6. **Operacje, Dywidendy i Podatki (`pages/5_Historia.py`)** — 3-zakładkowe centrum: dziennik operacji (`BUY`/`SELL`/`DIVIDEND`/`OBLIGACJE`), zarejestrowane dywidendy + kalendarz z Yahoo Finance oraz szacunkowy **kalkulator podatku Belki (PIT-38 / FIFO)** z obsługą **IKE/IKZE**, oficjalnych kursów **NBP (D-1)** i eksportu `.csv`.
+7. **Asystent AI (`pages/6_AsystentAI.py`)** — Czat z analitykiem Google Gemini (dual SDK: `google-genai` / `google-generativeai`) z pełnym kontekstem portfela i obligacji.
 
 ## Technologie
 * **Python 3.10+**
 * **Streamlit** (interfejs użytkownika)
 * **Pandas & NumPy** (obliczenia finansowe)
 * **Plotly** (interaktywne wykresy)
-* **yfinance** (pobieranie danych giełdowych i kursów FX)
+* **yfinance** (dane giełdowe, dywidendy i kursy FX)
+* **NBP API (`api.nbp.pl`)** (oficjalne kursy średnie D-1 do PIT-38)
 * **PyPortfolioOpt** (optymalizacja Markowitza)
-* **SQLite** (lokalna baza transakcji i listy obserwowanych)
-* **Google Gemini SDK (`google-genai`)** (moduł Asystenta AI)
+* **SQLite** (lokalna baza z automatyczną migracją schematu)
+* **Google Gemini SDK (`google-genai`)** (Asystent AI)
 
 ## Instrukcja Uruchomienia
 
@@ -55,4 +58,4 @@ python -m unittest discover -s tests -v
 ---
 *Projekt zrealizowany przy wsparciu sztucznej inteligencji (Google Gemini).*
 
-**Aplikacji NIE NALEŻY traktować jako porady inwestycyjnej. Prezentuje ona wyłącznie dane historyczne oraz wskaźniki statystyczne.**
+**Aplikacji NIE NALEŻY traktować jako porady inwestycyjnej ani podatkowej. Prezentuje ona wyłącznie dane historyczne, symulacje i szacunkowe wyliczenia statystyczne.**

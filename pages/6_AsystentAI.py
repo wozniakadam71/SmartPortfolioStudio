@@ -2,7 +2,9 @@ import os
 
 import streamlit as st
 
-from src.data import get_valued_portfolio, render_sidebar_profile
+from src.bonds import evaluate_bond
+from src.data import get_macro_assumptions, get_valued_portfolio, render_sidebar_profile
+from src.database import PortfolioDB
 
 # Obsługa nowego SDK google-genai z płynnym fallbackiem do starszego google-generativeai
 SDK_MODE = None
@@ -76,9 +78,9 @@ def build_portfolio_context() -> str:
         total_pct = (total_profit / total_cost * 100.0) if total_cost > 0 else 0.0
 
         lines = [
-            f"Łączna wartość portfela: {total_value:,.2f} PLN",
+            f"Łączna wartość portfela (brutto): {total_value:,.2f} PLN",
             f"Łączny koszt zakupu: {total_cost:,.2f} PLN",
-            f"Łączny wynik niezrealizowany: {total_profit:+,.2f} PLN ({total_pct:+.2f}%)",
+            f"Łączny wynik niezrealizowany (brutto): {total_profit:+,.2f} PLN ({total_pct:+.2f}%)",
             "",
             "Skład portfela:",
         ]
@@ -91,6 +93,23 @@ def build_portfolio_context() -> str:
                 f"ilość={r['quantity']:.6f}, wartość={r['value_pln']:,.2f} PLN ({share:.1f}% portfela), "
                 f"koszt={r['cost_pln']:,.2f} PLN, wynik={pnl:+,.2f} PLN ({pnl_pct:+.2f}%)"
             )
+
+        bonds_df = PortfolioDB().get_bonds(include_inactive=False)
+        if not bonds_df.empty:
+            f_cpi, f_nbp = get_macro_assumptions()
+            lines.append("")
+            lines.append(
+                f"Szczegóły obligacji skarbowych (założenia: CPI={f_cpi:.1f}%, NBP={f_nbp:.2f}%):"
+            )
+            for _, b in bonds_df.iterrows():
+                ev = evaluate_bond(b.to_dict(), forecast_cpi=f_cpi, forecast_nbp=f_nbp)
+                lines.append(
+                    f"- {b['series']} ({b['bond_type']}): {float(b['units']):.0f} szt., "
+                    f"nominał={ev['nominal']:,.2f} PLN, oproc. bieżące={ev['current_rate_pct']:.2f}%, "
+                    f"brutto={ev['gross_value']:,.2f} PLN, na rękę dziś netto={ev['total_net_value']:,.2f} PLN "
+                    f"(opłata={ev['early_fee_pln']:.2f} PLN, Belka={ev['tax_pln']:.2f} PLN), "
+                    f"wykup={b['maturity_date']}"
+                )
         return "\n".join(lines)
     except Exception as exc:
         return f"Błąd odczytu portfela: {exc}"

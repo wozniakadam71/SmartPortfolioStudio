@@ -191,86 +191,118 @@ with r2:
             help="Największe historyczne obsunięcie ceny od lokalnego szczytu w wybranym okresie.",
         )
 
-# --- SEKCJA WERDYKTU AI ---
+# --- PANEL SYGNAŁÓW TECHNICZNYCH ---
 st.markdown("---")
-st.subheader("🤖 Werdykt Algorytmu (Analiza Techniczna)")
+st.subheader("🧭 Sygnały Techniczne (Podsumowanie Wskaźników)")
 
 
-def get_technical_score(df_tech):
-    score = 0
-    reasons = []
-
-    if "RSI" in df_tech.columns and pd.notna(df_tech["RSI"].iloc[-1]):
-        last_rsi = float(df_tech["RSI"].iloc[-1])
-        if last_rsi < 30:
-            score += 2
-            reasons.append(f"🟢 RSI ({last_rsi:.1f}) wskazuje wyprzedanie (okazja?)")
-        elif last_rsi > 70:
-            score -= 2
-            reasons.append(f"🔴 RSI ({last_rsi:.1f}) wskazuje wykupienie")
+def get_technical_signals(df_tech):
+    trend = {"label": "⚪ Brak danych", "value": "---", "delta": None, "note": "Za mało danych do wyliczenia EMA 26."}
+    if (
+        "EMA_long" in df_tech.columns
+        and pd.notna(df_tech["EMA_long"].iloc[-1])
+        and pd.notna(df_tech["Close"].iloc[-1])
+        and float(df_tech["EMA_long"].iloc[-1]) != 0
+    ):
+        close_val = float(df_tech["Close"].iloc[-1])
+        ema_val = float(df_tech["EMA_long"].iloc[-1])
+        diff_pct = ((close_val - ema_val) / ema_val) * 100.0
+        if close_val > ema_val:
+            trend = {
+                "label": "🟢 Wzrostowy",
+                "value": f"{close_val:.2f} > {ema_val:.2f}",
+                "delta": f"{diff_pct:+.2f}% vs EMA 26",
+                "note": "Cena znajduje się powyżej średniej wykładniczej EMA 26.",
+            }
         else:
-            reasons.append(f"⚪ RSI ({last_rsi:.1f}) jest neutralne")
-    else:
-        reasons.append("⚪ RSI: brak wystarczających danych")
+            trend = {
+                "label": "🔴 Spadkowy",
+                "value": f"{close_val:.2f} ≤ {ema_val:.2f}",
+                "delta": f"{diff_pct:+.2f}% vs EMA 26",
+                "note": "Cena znajduje się poniżej średniej wykładniczej EMA 26.",
+            }
 
-    if "EMA_long" in df_tech.columns and pd.notna(df_tech["EMA_long"].iloc[-1]) and pd.notna(df_tech["Close"].iloc[-1]):
-        if float(df_tech["Close"].iloc[-1]) > float(df_tech["EMA_long"].iloc[-1]):
-            score += 3
-            reasons.append("🟢 Cena powyżej długoterminowej średniej (EMA 26)")
-        else:
-            score -= 3
-            reasons.append("🔴 Cena poniżej długoterminowej średniej (EMA 26)")
-
+    momentum = {"label": "⚪ Brak danych", "value": "---", "delta": None, "note": "Za mało danych do wyliczenia MACD."}
     if (
         "MACD" in df_tech.columns
         and "MACD_signal" in df_tech.columns
         and pd.notna(df_tech["MACD"].iloc[-1])
         and pd.notna(df_tech["MACD_signal"].iloc[-1])
     ):
-        if float(df_tech["MACD"].iloc[-1]) > float(df_tech["MACD_signal"].iloc[-1]):
-            score += 2
-            reasons.append("🟢 MACD powyżej linii sygnału")
-        elif float(df_tech["MACD"].iloc[-1]) < float(df_tech["MACD_signal"].iloc[-1]):
-            score -= 2
-            reasons.append("🔴 MACD poniżej linii sygnału")
+        macd_val = float(df_tech["MACD"].iloc[-1])
+        sig_val = float(df_tech["MACD_signal"].iloc[-1])
+        hist_val = macd_val - sig_val
+        if hist_val > 0:
+            momentum = {
+                "label": "🟢 Pozytywny",
+                "value": f"Hist: {hist_val:+.3f}",
+                "delta": f"MACD {macd_val:+.3f}",
+                "note": "Linia MACD znajduje się powyżej linii sygnału.",
+            }
+        elif hist_val < 0:
+            momentum = {
+                "label": "🔴 Negatywny",
+                "value": f"Hist: {hist_val:+.3f}",
+                "delta": f"MACD {macd_val:+.3f}",
+                "note": "Linia MACD znajduje się poniżej linii sygnału.",
+            }
+        else:
+            momentum = {
+                "label": "⚪ Neutralny",
+                "value": "Hist: 0.000",
+                "delta": f"MACD {macd_val:+.3f}",
+                "note": "Linia MACD pokrywa się z linią sygnału.",
+            }
 
-    return score, reasons
+    rsi_info = {"label": "⚪ Brak danych", "value": "---", "delta": None, "note": "Za mało danych do wyliczenia RSI (14)."}
+    if "RSI" in df_tech.columns and pd.notna(df_tech["RSI"].iloc[-1]):
+        last_rsi = float(df_tech["RSI"].iloc[-1])
+        if last_rsi < 30:
+            rsi_info = {
+                "label": "🟢 Wyprzedanie (< 30)",
+                "value": f"{last_rsi:.1f}",
+                "delta": "Niska strefa",
+                "note": "Odczyt sugeruje silną presję spadkową w krótkim terminie.",
+            }
+        elif last_rsi > 70:
+            rsi_info = {
+                "label": "🔴 Wykupienie (> 70)",
+                "value": f"{last_rsi:.1f}",
+                "delta": "Wysoka strefa",
+                "note": "Odczyt sugeruje silne wykupienie po ostatnich wzrostach.",
+            }
+        else:
+            rsi_info = {
+                "label": "⚪ Neutralna (30–70)",
+                "value": f"{last_rsi:.1f}",
+                "delta": "W normie",
+                "note": "Brak skrajnego wykupienia ani wyprzedania.",
+            }
+
+    return trend, momentum, rsi_info
 
 
 if len(df) > 30:
-    with st.container(border=True):
-        total_score, rationale = get_technical_score(df)
-
-        if total_score >= 4:
-            verdict, color = "MOCNE KUPUJ 🚀", "#2E8B57"
-        elif total_score >= 1:
-            verdict, color = "KUPUJ ↗️", "#00CC96"
-        elif total_score > -1:
-            verdict, color = "NEUTRALNIE 😐", "#AB63FA"
-        elif total_score > -4:
-            verdict, color = "SPRZEDAWAJ ↘️", "#FFA15A"
-        else:
-            verdict, color = "MOCNE SPRZEDAWAJ 🔻", "#EF553B"
-
-        v_col1, v_col2 = st.columns([1, 1])
-        with v_col1:
-            fig_gauge = go.Figure(go.Indicator(
-                mode="gauge+number", value=total_score, domain={'x': [0, 1], 'y': [0, 1]},
-                title={'text': "Siła Sygnału", 'font': {'size': 20}},
-                gauge={'axis': {'range': [-7, 7]}, 'bar': {'color': "black", 'thickness': 0.3},
-                       'steps': [{'range': [-7, -3], 'color': '#EF553B'}, {'range': [-3, -1], 'color': '#FFA15A'},
-                                 {'range': [-1, 1], 'color': '#AB63FA'}, {'range': [1, 3], 'color': '#00CC96'},
-                                 {'range': [3, 7], 'color': '#2E8B57'}]}
-            ))
-            fig_gauge.update_layout(height=250, margin=dict(l=20, r=20, t=30, b=20))
-            st.plotly_chart(fig_gauge, use_container_width=True, key="gauge_ai")
-
-        with v_col2:
-            st.markdown(f"### Decyzja: <span style='color:{color}'>{verdict}</span>", unsafe_allow_html=True)
-            st.write("**Dlaczego taka ocena?**")
-            for r in rationale: st.caption(f"{r}")
+    trend_sig, macd_sig, rsi_sig = get_technical_signals(df)
+    s_col1, s_col2, s_col3 = st.columns(3)
+    with s_col1:
+        with st.container(border=True):
+            st.markdown(f"**Trend (EMA 26):** {trend_sig['label']}")
+            st.metric("Relacja ceny do EMA", trend_sig["value"], delta=trend_sig["delta"])
+            st.caption(trend_sig["note"])
+    with s_col2:
+        with st.container(border=True):
+            st.markdown(f"**Impet (MACD):** {macd_sig['label']}")
+            st.metric("Histogram MACD", macd_sig["value"], delta=macd_sig["delta"])
+            st.caption(macd_sig["note"])
+    with s_col3:
+        with st.container(border=True):
+            st.markdown(f"**Strefa RSI (14):** {rsi_sig['label']}")
+            st.metric("Wartość RSI", rsi_sig["value"], delta=rsi_sig["delta"])
+            st.caption(rsi_sig["note"])
+    st.caption("Podsumowanie wskaźników ma charakter wyłącznie informacyjny i nie jest rekomendacją inwestycyjną.")
 else:
-    st.warning("⚠️ Za mało danych historycznych, aby algorytm mógł podjąć decyzję.")
+    st.warning("⚠️ Za mało danych historycznych, aby podsumować wskaźniki techniczne.")
 
 # --- SEKCJA FUNDAMENTALNA - RADAR ---
 st.markdown("---")
