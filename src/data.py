@@ -1,3 +1,4 @@
+import html
 import json
 import logging
 import re
@@ -25,6 +26,7 @@ from src.config import (
 )
 from src.database import PortfolioDB
 from src.taxes import calculate_fifo_lots_and_realized
+from src.ui import apply_app_theme
 
 logger = logging.getLogger(__name__)
 
@@ -741,6 +743,7 @@ def clear_portfolio_caches():
 
 def render_sidebar_profile():
     """Rysuje globalny profil użytkownika na pasku bocznym (imię/rola z bazy lub domyślne)."""
+    apply_app_theme()
     try:
         db = PortfolioDB()
         user_name = db.get_setting("user_name", DEFAULT_USER_NAME) or DEFAULT_USER_NAME
@@ -749,15 +752,16 @@ def render_sidebar_profile():
         user_name = DEFAULT_USER_NAME
         user_role = DEFAULT_USER_ROLE
 
+    safe_name = html.escape(str(user_name))
+    safe_role = html.escape(str(user_role))
+
     st.sidebar.markdown(
         f"""
-        <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 20px;">
-            <div style="background-color: #D4AF37; width: 45px; height: 45px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 20px;">
-                🧑‍💻
-            </div>
+        <div class="sps-profile-card">
+            <div class="sps-profile-avatar">🧑‍💻</div>
             <div>
-                <h3 style="margin: 0; padding: 0; font-size: 18px; color: #F0F2F6;">Witaj, {user_name}!</h3>
-                <p style="margin: 0; padding: 0; font-size: 12px; color: #8C9BB0;">{user_role}</p>
+                <p class="sps-profile-name">Witaj, {safe_name}!</p>
+                <p class="sps-profile-role">{safe_role}</p>
             </div>
         </div>
         """,

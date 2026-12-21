@@ -20,9 +20,22 @@ from src.taxes import (
     calculate_fifo_lots_and_realized,
     summarize_pit38_by_year,
 )
+from src.ui import (
+    apply_app_theme,
+    apply_column_style,
+    render_page_header,
+    style_plotly_chart,
+    style_signed_pnl,
+    style_tx_type,
+)
 
-st.set_page_config(page_title="Operacje, Dywidendy i Podatki", layout="wide")
-st.title("📜 Operacje, Dywidendy i Podatki (PIT-38)")
+st.set_page_config(page_title="Operacje, Dywidendy i Podatki", layout="wide", page_icon="📜")
+apply_app_theme()
+render_page_header(
+    "Operacje, Dywidendy i Podatki (PIT-38)",
+    "Pełny dziennik transakcji, kalendarz dywidend oraz automatyczne rozliczenie FIFO z kursami NBP D-1",
+    badge="HISTORIA I PODATKI",
+)
 render_sidebar_profile()
 
 db = PortfolioDB()
@@ -177,19 +190,20 @@ with tab_journal:
                     y=df_sorted["Skumulowane wpłaty (PLN)"],
                     mode="lines+markers",
                     name="Skumulowane wpłaty",
-                    line=dict(color="#00CC96", width=3),
-                    marker=dict(size=6),
+                    fill="tozeroy",
+                    fillcolor="rgba(16, 185, 129, 0.14)",
+                    line=dict(color="#10B981", width=2.8),
+                    marker=dict(size=6, color="#10B981", line=dict(color="#0B0F17", width=1)),
                     hovertemplate="%{x|%d.%m.%Y}<br>Łącznie: %{y:,.0f} PLN<extra></extra>",
                 )
             )
             fig.update_layout(
-                height=320,
-                hovermode="x unified",
                 margin=dict(l=20, r=20, t=20, b=20),
                 yaxis_title="PLN",
                 xaxis_title="",
             )
-            st.plotly_chart(fig, use_container_width=True, key="journal_cum_buys")
+            style_plotly_chart(fig, height=330, hovermode="x unified")
+            st.plotly_chart(fig, use_container_width=True, theme=None, key="journal_cum_buys")
 
         st.markdown("---")
         st.subheader("🏦 Ile Zainwestowałeś w Każde Aktywo")
@@ -205,18 +219,19 @@ with tab_journal:
                     x=df_per_asset["Wartość (PLN)"],
                     y=df_per_asset["Aktywo"],
                     orientation="h",
-                    marker_color="#636EFA",
+                    marker=dict(color="#3B82F6", line=dict(color="rgba(59, 130, 246, 0.3)", width=1)),
                     text=df_per_asset["Wartość (PLN)"].apply(lambda x: f"{x:,.0f} PLN"),
                     textposition="outside",
+                    textfont=dict(color="#E2E8F0"),
                 )
             )
             fig2.update_layout(
-                height=400,
                 margin=dict(l=20, r=100, t=20, b=20),
                 xaxis_title="Wpłacona kwota (PLN)",
                 yaxis_title="",
             )
-            st.plotly_chart(fig2, use_container_width=True, key="journal_per_asset")
+            style_plotly_chart(fig2, height=400)
+            st.plotly_chart(fig2, use_container_width=True, theme=None, key="journal_per_asset")
 
     st.markdown("---")
     st.subheader("📋 Wszystkie Operacje")
@@ -255,15 +270,20 @@ with tab_journal:
             ["Data", "Typ", "Konto", "Aktywo", "Ilość", "Cena / Kwota", "Waluta", "Prowizja", "Wartość (PLN)"]
         ]
 
+        journal_styled = apply_column_style(
+            display.style,
+            style_tx_type,
+            subset=["Typ"],
+        ).format(
+            {
+                "Ilość": "{:.6f}",
+                "Cena / Kwota": "{:,.4f}",
+                "Prowizja": "{:,.2f}",
+                "Wartość (PLN)": "{:,.2f} zł",
+            }
+        )
         st.dataframe(
-            display.style.format(
-                {
-                    "Ilość": "{:.6f}",
-                    "Cena / Kwota": "{:,.4f}",
-                    "Prowizja": "{:,.2f}",
-                    "Wartość (PLN)": "{:,.2f} zł",
-                }
-            ),
+            journal_styled,
             use_container_width=True,
             hide_index=True,
         )
@@ -312,13 +332,15 @@ with tab_dividends:
                 go.Bar(
                     x=m_agg["Miesiąc"],
                     y=m_agg["net_pln"],
-                    marker_color="#00CC96",
+                    marker=dict(color="#10B981", line=dict(color="rgba(16, 185, 129, 0.3)", width=1)),
                     text=m_agg["net_pln"].apply(lambda x: f"{x:,.2f} zł"),
                     textposition="outside",
+                    textfont=dict(color="#E2E8F0"),
                 )
             )
-            fig_div.update_layout(height=300, margin=dict(l=20, r=20, t=20, b=20), yaxis_title="PLN")
-            st.plotly_chart(fig_div, use_container_width=True, key="div_monthly_chart")
+            fig_div.update_layout(margin=dict(l=20, r=20, t=24, b=20), yaxis_title="PLN")
+            style_plotly_chart(fig_div, height=310)
+            st.plotly_chart(fig_div, use_container_width=True, theme=None, key="div_monthly_chart")
 
         div_disp = divs_df[
             ["pay_date", "ticker", "account", "gross_native", "currency", "gross_pln", "wht_pln", "tax_due_pl_pln", "net_pln"]
@@ -487,17 +509,22 @@ with tab_pit:
             "Koszt FIFO (PLN)",
             "Zysk/Strata (PLN)",
         ]
+        sales_styled = apply_column_style(
+            s_disp.style,
+            style_signed_pnl,
+            subset=["Zysk/Strata (PLN)"],
+        ).format(
+            {
+                "Ilość": "{:.6f}",
+                "Cena": "{:,.4f}",
+                "Kurs FX": "{:.4f}",
+                "Przychód (PLN)": "{:,.2f} zł",
+                "Koszt FIFO (PLN)": "{:,.2f} zł",
+                "Zysk/Strata (PLN)": "{:+,.2f} zł",
+            }
+        )
         st.dataframe(
-            s_disp.style.format(
-                {
-                    "Ilość": "{:.6f}",
-                    "Cena": "{:,.4f}",
-                    "Kurs FX": "{:.4f}",
-                    "Przychód (PLN)": "{:,.2f} zł",
-                    "Koszt FIFO (PLN)": "{:,.2f} zł",
-                    "Zysk/Strata (PLN)": "{:+,.2f} zł",
-                }
-            ),
+            sales_styled,
             use_container_width=True,
             hide_index=True,
         )

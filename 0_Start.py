@@ -11,12 +11,24 @@ from src.data import (
     render_sidebar_profile,
 )
 from src.database import PortfolioDB
+from src.ui import (
+    ASSET_COLOR_MAP,
+    apply_app_theme,
+    apply_column_style,
+    render_page_header,
+    style_plotly_chart,
+    style_tx_type,
+)
 
 st.set_page_config(page_title="Smart Portfolio Studio", layout="wide", page_icon="📈")
+apply_app_theme()
 
-st.title("🚀 Smart Portfolio Studio")
+render_page_header(
+    "Smart Portfolio Studio",
+    "Centrum dowodzenia Twoimi finansami — rynek, portfel i obligacje w jednym miejscu",
+    badge="DASHBOARD",
+)
 render_sidebar_profile()
-st.markdown("### Centrum dowodzenia Twoimi finansami")
 
 # --- POBIERANIE DANYCH (poza elementami UI!) ---
 indices = get_market_indices_snapshot()
@@ -39,7 +51,6 @@ events_df = get_upcoming_bond_events(
 )
 
 # --- 1. PULS RYNKU ---
-st.markdown("---")
 st.markdown("#### 🌍 Puls Rynku (Na żywo)")
 
 cols = st.columns(max(len(indices), 1))
@@ -119,27 +130,35 @@ else:
     with col_chart:
         with st.container(border=True):
             st.markdown("##### 🛡️ Alokacja wg Klas Aktywów")
-            color_map = {
-                "📈 Akcje / ETF": "#636EFA",
-                "🏦 Obligacje / Bezpieczne": "#00CC96",
-                "🥇 Surowce / Złoto": "#FFD700",
-                "🪙 Krypto": "#FFA15A",
-            }
             cat_df = valued_df.groupby("Kategoria")["Wartość (PLN)"].sum().reset_index()
             fig_alloc = px.pie(
                 cat_df,
                 values="Wartość (PLN)",
                 names="Kategoria",
-                hole=0.45,
+                hole=0.58,
                 color="Kategoria",
-                color_discrete_map=color_map,
+                color_discrete_map=ASSET_COLOR_MAP,
             )
             fig_alloc.update_layout(
-                height=310,
                 margin=dict(l=10, r=10, t=10, b=10),
-                legend=dict(orientation="h", yanchor="top", y=-0.05, xanchor="center", x=0.5),
+                legend=dict(orientation="h", yanchor="top", y=-0.06, xanchor="center", x=0.5),
+                annotations=[
+                    dict(
+                        text=f"<b>{total_gross:,.0f} zł</b><br><span style='font-size:11px;color:#94A3B8'>Brutto</span>",
+                        x=0.5,
+                        y=0.5,
+                        font=dict(size=15, color="#F8FAFC"),
+                        showarrow=False,
+                    )
+                ],
             )
-            st.plotly_chart(fig_alloc, use_container_width=True, key="dashboard_alloc_pie")
+            style_plotly_chart(fig_alloc, height=320, is_pie=True)
+            st.plotly_chart(
+                fig_alloc,
+                use_container_width=True,
+                theme=None,
+                key="dashboard_alloc_pie",
+            )
 
     with col_side:
         with st.container(border=True):
@@ -187,31 +206,69 @@ else:
                     .head(5)
                 )
                 rec_df["Data"] = rec_df["_dt"].dt.strftime("%d.%m.%Y").fillna("---")
+                rec_styled = apply_column_style(
+                    rec_df[["Data", "Typ", "Aktywo", "Ilość"]].style,
+                    style_tx_type,
+                    subset=["Typ"],
+                ).format({"Ilość": "{:,.4f}"})
                 st.dataframe(
-                    rec_df[["Data", "Typ", "Aktywo", "Ilość"]].style.format({"Ilość": "{:,.4f}"}),
+                    rec_styled,
                     use_container_width=True,
                     hide_index=True,
                 )
             else:
                 st.caption("Brak zapisanych operacji.")
 
-# --- 4. NAWIGACJA I CYTAT ---
+# --- 4. SZYBKI DOSTĘP DO MODUŁÓW I CYTAT ---
 st.markdown("---")
-c1, c2 = st.columns([2, 1])
+st.markdown("#### 🧭 Szybki dostęp do modułów")
 
-with c1:
+nav_r1_c1, nav_r1_c2, nav_r1_c3 = st.columns(3)
+with nav_r1_c1:
     with st.container(border=True):
-        st.info("👈 **Użyj menu po lewej**, aby przejść do szczegółowych modułów.")
-        st.markdown("""
-        * 📊 **Analiza:** Wykresy świecowe, RSI Wildera, MACD, EMA, panel sygnałów technicznych, fundamenty i *Buy & Hold*.
-        * 💼 **Portfel:** Akcje, ETF-y, krypto, złoto, sprzedaże (`SELL`), dywidendy, **prawdziwa krzywa kapitału (XIRR/TWR/PME)** oraz pełny moduł **obligacji skarbowych** (`OTS/ROR/DOR/TOS/COI/EDO`).
-        * 🔮 **Prognozy:** Kalkulator *Rentier* (procent składany) i symulator *Monte Carlo*.
-        * 🛠️ **Narzędzia:** Mapa korelacji, optymalizator *Markowitza* (z limitem wagi) i **Rebalancing (DCA)**.
-        * 📜 **Historia:** Dziennik operacji, kalendarz dywidend oraz kalkulator **podatku Belki (PIT-38 / FIFO / NBP D-1)**.
-        """)
+        st.page_link("pages/1_Analiza.py", label="📊 Analiza Akcji i ETF", use_container_width=True)
+        st.markdown(
+            '<p class="sps-nav-desc">Świece, RSI Wildera, MACD, EMA, sygnały techniczne, fundamenty i porównanie Lump Sum vs DCA.</p>',
+            unsafe_allow_html=True,
+        )
+with nav_r1_c2:
+    with st.container(border=True):
+        st.page_link("pages/2_Portfel.py", label="💼 Portfel i Obligacje", use_container_width=True)
+        st.markdown(
+            '<p class="sps-nav-desc">Akcje, ETF-y, krypto, złoto, krzywa kapitału XIRR/TWR/PME oraz pełny moduł obligacji skarbowych.</p>',
+            unsafe_allow_html=True,
+        )
+with nav_r1_c3:
+    with st.container(border=True):
+        st.page_link("pages/3_Prognozy.py", label="🔮 Prognozy i Symulacje", use_container_width=True)
+        st.markdown(
+            '<p class="sps-nav-desc">Kalkulator Rentier z inflacją i podatkiem Belki oraz symulator scenariuszy Monte Carlo.</p>',
+            unsafe_allow_html=True,
+        )
 
-with c2:
+nav_r2_c1, nav_r2_c2, nav_r2_c3 = st.columns([1, 1, 1])
+with nav_r2_c1:
     with st.container(border=True):
-        st.success("💡 **Cytat Dnia:**")
-        st.markdown("> *„Rynek to mechanizm przenoszenia pieniędzy od niecierpliwych do cierpliwych.”*")
-        st.caption("— Warren Buffett")
+        st.page_link("pages/4_Narzedzia.py", label="🛠️ Narzędzia Portfelowe", use_container_width=True)
+        st.markdown(
+            '<p class="sps-nav-desc">Mapa korelacji, optymalizator Markowitza z limitem wagi i kalkulator rebalancingu DCA.</p>',
+            unsafe_allow_html=True,
+        )
+with nav_r2_c2:
+    with st.container(border=True):
+        st.page_link("pages/5_Historia.py", label="📜 Historia i PIT-38", use_container_width=True)
+        st.markdown(
+            '<p class="sps-nav-desc">Dziennik operacji, kalendarz dywidend oraz rozliczenie podatku Belki (PIT-38 / FIFO / NBP D-1).</p>',
+            unsafe_allow_html=True,
+        )
+with nav_r2_c3:
+    with st.container(border=True):
+        st.markdown(
+            """
+            <div class="sps-quote-box">
+                <p class="sps-quote-text">„Rynek to mechanizm przenoszenia pieniędzy od niecierpliwych do cierpliwych.”</p>
+                <p class="sps-quote-author">— Warren Buffett</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )

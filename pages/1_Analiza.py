@@ -9,10 +9,16 @@ from src.data import StockData, render_sidebar_profile
 from src.analyzer import StockAnalyzer
 from src.database import WatchlistDB
 from src.backtester import SimpleBacktester
+from src.ui import apply_app_theme, render_page_header, style_plotly_chart
 
 # Setup glownej strony
-st.set_page_config(page_title="Analiza Akcji", layout="wide")
-st.title("📊 Smart Portfolio Studio - Analiza Akcji")
+st.set_page_config(page_title="Analiza Akcji", layout="wide", page_icon="📊")
+apply_app_theme()
+render_page_header(
+    "Analiza Akcji i ETF",
+    "Wykresy świecowe, sygnały techniczne (RSI Wildera, MACD, EMA), fundamenty i porównanie Lump Sum vs DCA",
+    badge="ANALIZA RYNKU",
+)
 render_sidebar_profile()
 
 # Panel boczny
@@ -361,17 +367,16 @@ try:
                         theta=categories,
                         fill="toself",
                         name=ticker,
-                        line=dict(color="#00CC96"),
-                        fillcolor="rgba(0, 204, 150, 0.2)",
+                        line=dict(color="#10B981", width=2.5),
+                        fillcolor="rgba(16, 185, 129, 0.22)",
                     )
                 )
                 fig.update_layout(
                     polar=dict(radialaxis=dict(visible=True, range=[0, 100])),
-                    showlegend=False,
                     margin=dict(l=40, r=40, t=20, b=20),
-                    height=300,
                 )
-                st.plotly_chart(fig, use_container_width=True, key="radar_chart")
+                style_plotly_chart(fig, height=300, showlegend=False, is_polar=True)
+                st.plotly_chart(fig, use_container_width=True, theme=None, key="radar_chart")
 
             with col_desc:
                 st.markdown("#### 🔍 Szybka Diagnoza")
@@ -399,29 +404,46 @@ st.subheader(f"🕯️ Wykres Cenowy: {ticker}")
 
 fig_price = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.05, row_width=[0.2, 0.7])
 fig_price.add_trace(
-    go.Candlestick(x=df.index, open=df['Open'], high=df['High'], low=df['Low'], close=df['Close'], name='Cena'), row=1,
-    col=1)
+    go.Candlestick(
+        x=df.index,
+        open=df['Open'],
+        high=df['High'],
+        low=df['Low'],
+        close=df['Close'],
+        name='Cena',
+        increasing_line_color="#10B981",
+        decreasing_line_color="#F43F5E",
+        increasing_fillcolor="#10B981",
+        decreasing_fillcolor="#F43F5E",
+    ),
+    row=1,
+    col=1,
+)
 
 if "EMA_short" in df.columns and "EMA_long" in df.columns:
     fig_price.add_trace(
-        go.Scatter(x=df.index, y=df["EMA_short"], mode="lines", name="EMA 12", line=dict(color='orange', width=1.5)),
+        go.Scatter(x=df.index, y=df["EMA_short"], mode="lines", name="EMA 12", line=dict(color="#F59E0B", width=1.6)),
         row=1, col=1)
     fig_price.add_trace(
-        go.Scatter(x=df.index, y=df["EMA_long"], mode="lines", name="EMA 26", line=dict(color='purple', width=1.5)),
+        go.Scatter(x=df.index, y=df["EMA_long"], mode="lines", name="EMA 26", line=dict(color="#A78BFA", width=1.6)),
         row=1, col=1)
 
 colors = [
-    "#00CC96" if float(c) >= float(o) else "#EF553B"
+    "rgba(16, 185, 129, 0.65)" if float(c) >= float(o) else "rgba(244, 63, 94, 0.65)"
     for o, c in zip(df["Open"], df["Close"])
 ]
-fig_price.add_trace(go.Bar(x=df.index, y=df["Volume"], name="Wolumen", marker_color=colors, opacity=0.5), row=2, col=1)
+fig_price.add_trace(go.Bar(x=df.index, y=df["Volume"], name="Wolumen", marker_color=colors), row=2, col=1)
 
-fig_price.update_layout(xaxis_rangeslider_visible=False, hovermode='x unified', height=600,
-                        margin=dict(l=20, r=20, t=40, b=20),
-                        xaxis=dict(rangebreaks=[dict(bounds=["sat", "mon"])]) if "USD" not in ticker else None)
+fig_price.update_layout(
+    xaxis_rangeslider_visible=False,
+    margin=dict(l=20, r=20, t=25, b=20),
+    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    xaxis=dict(rangebreaks=[dict(bounds=["sat", "mon"])]) if "USD" not in ticker else None,
+)
+style_plotly_chart(fig_price, height=580, hovermode="x unified")
 
 with st.container(border=True):
-    st.plotly_chart(fig_price, use_container_width=True, key="main_price_chart")
+    st.plotly_chart(fig_price, use_container_width=True, theme=None, key="main_price_chart")
 
 with st.expander("ℹ️ Jak czytać ten wykres? (Świece + EMA)"):
     st.markdown("""
@@ -446,19 +468,32 @@ if benchmark_ticker:
                 norm_bench = bench_close / float(bench_close.iloc[0]) * 100
 
                 fig_compare = go.Figure()
-                fig_compare.add_trace(go.Scatter(x=norm_main.index, y=norm_main, mode="lines", name=ticker))
                 fig_compare.add_trace(
-                    go.Scatter(x=norm_bench.index, y=norm_bench, mode="lines", name=benchmark_ticker, line=dict(dash="dash"))
+                    go.Scatter(x=norm_main.index, y=norm_main, mode="lines", name=ticker, line=dict(color="#3B82F6", width=2.5))
+                )
+                fig_compare.add_trace(
+                    go.Scatter(
+                        x=norm_bench.index,
+                        y=norm_bench,
+                        mode="lines",
+                        name=benchmark_ticker,
+                        line=dict(color="#D4AF37", width=2.2, dash="dash"),
+                    )
                 )
 
                 fig_compare.update_layout(
-                    title="Porównanie stopy zwrotu (Start = 100)",
                     xaxis_title="Data",
                     yaxis_title="Wartość znormalizowana",
-                    hovermode="x unified",
-                    margin=dict(l=20, r=20, t=40, b=20),
+                    margin=dict(l=20, r=20, t=42, b=20),
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                 )
-                st.plotly_chart(fig_compare, use_container_width=True, key="compare_chart")
+                style_plotly_chart(
+                    fig_compare,
+                    title="Porównanie stopy zwrotu (Start = 100)",
+                    height=360,
+                    hovermode="x unified",
+                )
+                st.plotly_chart(fig_compare, use_container_width=True, theme=None, key="compare_chart")
         else:
             st.warning(f"Nieprawidłowe dane do porównania dla {benchmark_ticker}.")
     else:
@@ -470,13 +505,32 @@ if "MACD" in df.columns and "MACD_signal" in df.columns:
     st.subheader("📊 Wskaźnik MACD")
     with st.container(border=True):
         fig_macd = go.Figure()
+        macd_hist = df["MACD"] - df["MACD_signal"]
+        hist_colors = [
+            "rgba(16, 185, 129, 0.5)" if float(v) >= 0 else "rgba(244, 63, 94, 0.5)"
+            for v in macd_hist.fillna(0.0)
+        ]
         fig_macd.add_trace(
-            go.Scatter(x=df.index, y=df["MACD"], mode="lines", name="MACD (Szybka)", line=dict(color="blue", width=2)))
-        fig_macd.add_trace(go.Scatter(x=df.index, y=df["MACD_signal"], mode="lines", name="Sygnał (Wolna)",
-                                      line=dict(color="red", width=2)))
+            go.Bar(x=df.index, y=macd_hist, name="Histogram", marker_color=hist_colors)
+        )
+        fig_macd.add_trace(
+            go.Scatter(x=df.index, y=df["MACD"], mode="lines", name="MACD (Szybka)", line=dict(color="#3B82F6", width=2))
+        )
+        fig_macd.add_trace(
+            go.Scatter(x=df.index, y=df["MACD_signal"], mode="lines", name="Sygnał (Wolna)", line=dict(color="#F43F5E", width=2))
+        )
 
-        fig_macd.update_layout(title=f"MACD dla {ticker}", hovermode="x unified", margin=dict(l=20, r=20, t=40, b=20))
-        st.plotly_chart(fig_macd, use_container_width=True, key="macd_chart")
+        fig_macd.update_layout(
+            margin=dict(l=20, r=20, t=42, b=20),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        )
+        style_plotly_chart(
+            fig_macd,
+            title=f"MACD dla {ticker}",
+            height=330,
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig_macd, use_container_width=True, theme=None, key="macd_chart")
 
         with st.expander("ℹ️ Jak czytać sygnały MACD? (Kliknij, aby rozwinąć)"):
             st.markdown("""
@@ -495,14 +549,27 @@ if "RSI" in df.columns:
     st.subheader("📉 Wskaźnik RSI")
     with st.container(border=True):
         fig_rsi = go.Figure()
-        fig_rsi.add_trace(go.Scatter(x=df.index, y=df["RSI"], mode="lines", name="RSI"))
+        fig_rsi.add_hrect(y0=70, y1=100, fillcolor="rgba(244, 63, 94, 0.10)", line_width=0)
+        fig_rsi.add_hrect(y0=0, y1=30, fillcolor="rgba(16, 185, 129, 0.10)", line_width=0)
+        fig_rsi.add_trace(
+            go.Scatter(x=df.index, y=df["RSI"], mode="lines", name="RSI", line=dict(color="#A78BFA", width=2.2))
+        )
 
         # Poziome linie
-        fig_rsi.add_hline(y=70, line_dash="dash", line_color="red", annotation_text="Wykupienie (70)")
-        fig_rsi.add_hline(y=30, line_dash="dash", line_color="green", annotation_text="Wyprzedanie (30)")
+        fig_rsi.add_hline(y=70, line_dash="dash", line_color="#F43F5E", annotation_text="Wykupienie (70)")
+        fig_rsi.add_hline(y=30, line_dash="dash", line_color="#10B981", annotation_text="Wyprzedanie (30)")
 
-        fig_rsi.update_layout(title=f"RSI dla {ticker}", hovermode="x unified", margin=dict(l=20, r=20, t=40, b=20))
-        st.plotly_chart(fig_rsi, use_container_width=True, key="rsi_chart")
+        fig_rsi.update_layout(
+            margin=dict(l=20, r=20, t=42, b=20),
+            yaxis=dict(range=[0, 100]),
+        )
+        style_plotly_chart(
+            fig_rsi,
+            title=f"RSI dla {ticker}",
+            height=300,
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig_rsi, use_container_width=True, theme=None, key="rsi_chart")
 
 # PORÓWNANIE STRATEGII: LUMP SUM vs DCA
 st.markdown("---")
@@ -570,7 +637,7 @@ with st.container(border=True):
                     y=curves["Regularnie (DCA)"],
                     mode="lines",
                     name=f"Regularnie (DCA, {res_dca['monthly_chunk']:,.0f} {currency}/mies.)",
-                    line=dict(color="#00CC96", width=2.5),
+                    line=dict(color="#10B981", width=2.5),
                 )
             )
             fig_dca.add_trace(
@@ -579,17 +646,16 @@ with st.container(border=True):
                     y=curves["Wpłacony kapitał (DCA)"],
                     mode="lines",
                     name="Wpłacony kapitał (DCA)",
-                    line=dict(color="#EF553B", width=1.5, dash="dash"),
+                    line=dict(color="#F43F5E", width=1.6, dash="dash"),
                 )
             )
             fig_dca.update_layout(
-                height=320,
-                hovermode="x unified",
                 margin=dict(l=20, r=20, t=20, b=20),
                 yaxis_title=currency,
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
             )
-            st.plotly_chart(fig_dca, use_container_width=True, key="lump_sum_vs_dca_chart")
+            style_plotly_chart(fig_dca, height=330, hovermode="x unified")
+            st.plotly_chart(fig_dca, use_container_width=True, theme=None, key="lump_sum_vs_dca_chart")
 
 # NEWSY
 st.markdown("---")

@@ -136,7 +136,7 @@ def read_xlsx_sheets(file_bytes: bytes) -> dict[str, list[list]]:
             }
         finally:
             wb.close()
-    except ImportError:
+    except Exception:
         return _read_xlsx_sheets_stdlib(file_bytes)
 
 

@@ -14,6 +14,14 @@ from src.data import (
 )
 from src.database import PortfolioDB
 from src.rebalancer import calculate_dca_rebalancing
+from src.ui import (
+    CHART_COLORS,
+    apply_app_theme,
+    apply_column_style,
+    render_page_header,
+    style_plotly_chart,
+    style_signed_pnl,
+)
 
 try:
     from pypfopt import EfficientFrontier, expected_returns, risk_models
@@ -21,8 +29,13 @@ except ImportError:
     st.error("Biblioteka 'PyPortfolioOpt' nie jest zainstalowana. Użyj: pip install PyPortfolioOpt")
     st.stop()
 
-st.set_page_config(page_title="Narzędzia Analityczne", layout="wide")
-st.title("🛠️ Zaawansowane Narzędzia Portfelowe")
+st.set_page_config(page_title="Narzędzia Analityczne", layout="wide", page_icon="🛠️")
+apply_app_theme()
+render_page_header(
+    "Zaawansowane Narzędzia Portfelowe",
+    "Mapa korelacji, optymalizator Markowitza z limitem wagi oraz kalkulator rebalancingu DCA",
+    badge="NARZĘDZIA",
+)
 render_sidebar_profile()
 
 
@@ -138,8 +151,9 @@ with tab1:
                     zmax=1,
                     labels=dict(color="Korelacja"),
                 )
-                fig_corr.update_layout(height=600, margin=dict(t=30, b=30, l=30, r=30))
-                st.plotly_chart(fig_corr, use_container_width=True, key="heatmap_corr", theme="streamlit")
+                fig_corr.update_layout(margin=dict(t=25, b=25, l=25, r=25))
+                style_plotly_chart(fig_corr, height=580, is_heatmap=True)
+                st.plotly_chart(fig_corr, use_container_width=True, key="heatmap_corr", theme=None)
 
 # ==========================================
 # ZAKŁADKA 2: OPTYMALIZATOR
@@ -239,9 +253,19 @@ with tab2:
                         st.markdown("##### ⚖️ Sugerowane Wagi (Matematyka)")
                         df_weights = pd.DataFrame.from_dict(cleaned_weights, orient="index", columns=["Waga"])
                         df_weights = df_weights[df_weights["Waga"] > 0.0001]
-                        fig_pie = px.pie(df_weights, values="Waga", names=df_weights.index, hole=0.4)
-                        fig_pie.update_layout(margin=dict(t=20, b=20, l=20, r=20))
-                        st.plotly_chart(fig_pie, use_container_width=True, key="opt_pie", theme="streamlit")
+                        fig_pie = px.pie(
+                            df_weights,
+                            values="Waga",
+                            names=df_weights.index,
+                            hole=0.52,
+                            color_discrete_sequence=CHART_COLORS,
+                        )
+                        fig_pie.update_layout(
+                            margin=dict(t=15, b=15, l=15, r=15),
+                            legend=dict(orientation="h", yanchor="top", y=-0.05, xanchor="center", x=0.5),
+                        )
+                        style_plotly_chart(fig_pie, height=340, is_pie=True)
+                        st.plotly_chart(fig_pie, use_container_width=True, key="opt_pie", theme=None)
 
                 with c2:
                     with st.container(border=True):
@@ -267,9 +291,19 @@ with tab2:
                                 )
                             df_comp = pd.DataFrame(comparison_data).set_index("Ticker")
 
-                            fig_bar = px.bar(df_comp, barmode="group", labels={"value": "Waga w Portfelu (%)"})
-                            fig_bar.update_layout(margin=dict(t=20, b=20, l=20, r=20), legend_title_text=None)
-                            st.plotly_chart(fig_bar, use_container_width=True, key="opt_bar", theme="streamlit")
+                            fig_bar = px.bar(
+                                df_comp,
+                                barmode="group",
+                                labels={"value": "Waga w Portfelu (%)"},
+                                color_discrete_sequence=["#3B82F6", "#10B981"],
+                            )
+                            fig_bar.update_layout(
+                                margin=dict(t=15, b=15, l=15, r=15),
+                                legend_title_text=None,
+                                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                            )
+                            style_plotly_chart(fig_bar, height=340)
+                            st.plotly_chart(fig_bar, use_container_width=True, key="opt_bar", theme=None)
                         else:
                             st.info("Kup aktywa do portfela, by zobaczyć porównanie.")
             except Exception as e:
@@ -370,17 +404,22 @@ with tab3:
     rebal_df = calculate_dca_rebalancing(current_values_pln, target_weights, contribution_pln)
 
     st.markdown("##### 💡 Sugerowany podział wpłaty")
+    rebal_styled = apply_column_style(
+        rebal_df.style,
+        style_signed_pnl,
+        subset=["Odchylenie (pkt %)"],
+    ).format(
+        {
+            "Obecnie (PLN)": "{:,.2f} zł",
+            "Obecnie (%)": "{:.1f}%",
+            "Cel (%)": "{:.1f}%",
+            "Odchylenie (pkt %)": "{:+.1f} pkt %",
+            "Do dokupienia (PLN)": "{:,.2f} zł",
+            "Po wpłacie (%)": "{:.1f}%",
+        }
+    )
     st.dataframe(
-        rebal_df.style.format(
-            {
-                "Obecnie (PLN)": "{:,.2f} zł",
-                "Obecnie (%)": "{:.1f}%",
-                "Cel (%)": "{:.1f}%",
-                "Odchylenie (pkt %)": "{:+.1f} pkt %",
-                "Do dokupienia (PLN)": "{:,.2f} zł",
-                "Po wpłacie (%)": "{:.1f}%",
-            }
-        ),
+        rebal_styled,
         use_container_width=True,
         hide_index=True,
     )
@@ -390,15 +429,16 @@ with tab3:
         chart_df,
         barmode="group",
         labels={"value": "Udział (%)", "variable": "Wariant"},
+        color_discrete_sequence=["#64748B", "#3B82F6", "#D4AF37"],
     )
     fig_rebal.update_layout(
-        height=360,
         margin=dict(l=20, r=20, t=20, b=20),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
+    style_plotly_chart(fig_rebal, height=360)
     st.plotly_chart(
         fig_rebal,
         use_container_width=True,
         key=f"rebal_bar_{rebal_scope}",
-        theme="streamlit",
+        theme=None,
     )

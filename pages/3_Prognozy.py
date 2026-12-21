@@ -4,9 +4,15 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src.data import StockData, get_portfolio_snapshot, render_sidebar_profile
+from src.ui import apply_app_theme, render_page_header, style_plotly_chart
 
-st.set_page_config(page_title="Prognozy i Symulacje", layout="wide")
-st.title("🔮 Prognozy i Symulacje")
+st.set_page_config(page_title="Prognozy i Symulacje", layout="wide", page_icon="🔮")
+apply_app_theme()
+render_page_header(
+    "Prognozy i Symulacje",
+    "Kalkulator Rentier z uwzględnieniem inflacji i podatku Belki oraz symulator scenariuszy Monte Carlo",
+    badge="PROGNOZY",
+)
 render_sidebar_profile()
 
 # --- TWORZENIE ZAKŁADEK NA STRONIE ---
@@ -109,17 +115,21 @@ with tab1:
     st.markdown("### 📊 Wyniki Symulacji")
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        st.metric("🏁 Majątek nominalny (netto)", f"{final_net:,.0f} PLN")
+        with st.container(border=True):
+            st.metric("🏁 Majątek nominalny (netto)", f"{final_net:,.0f} PLN")
     with c2:
-        st.metric(
-            "🛒 Realna siła nabywcza (dziś)",
-            f"{final_real:,.0f} PLN",
-            help=f"Wartość w dzisiejszych złotówkach po uwzględnieniu inflacji {inflation_rate:.1f}% r/r.",
-        )
+        with st.container(border=True):
+            st.metric(
+                "🛒 Realna siła nabywcza (dziś)",
+                f"{final_real:,.0f} PLN",
+                help=f"Wartość w dzisiejszych złotówkach po uwzględnieniu inflacji {inflation_rate:.1f}% r/r.",
+            )
     with c3:
-        st.metric("💸 Wpłacisz łącznie", f"{final_invested:,.0f} PLN")
+        with st.container(border=True):
+            st.metric("💸 Wpłacisz łącznie", f"{final_invested:,.0f} PLN")
     with c4:
-        st.metric("📈 Czysty Zysk Netto", f"{pure_profit_net:,.0f} PLN")
+        with st.container(border=True):
+            st.metric("📈 Czysty Zysk Netto", f"{pure_profit_net:,.0f} PLN")
 
     if apply_belka:
         st.caption(f"ℹ️ Szacowany podatek Belki (19%) na końcu okresu: **{total_tax:,.0f} PLN**.")
@@ -134,7 +144,8 @@ with tab1:
                 mode="lines",
                 name="Majątek nominalny (netto)",
                 fill="tozeroy",
-                line=dict(color="#00CC96", width=3),
+                fillcolor="rgba(16, 185, 129, 0.16)",
+                line=dict(color="#10B981", width=2.8),
             )
         )
         fig.add_trace(
@@ -152,18 +163,22 @@ with tab1:
                 y=invested_cash,
                 mode="lines",
                 name="Tylko Wpłaty",
-                line=dict(color="#EF553B", width=2, dash="dash"),
+                line=dict(color="#F43F5E", width=2, dash="dash"),
             )
         )
         fig.update_layout(
-            title=f"Prognoza: {years} lat, {interest_rate}% zysku, {inflation_rate}% inflacji",
             xaxis_title="Rok",
             yaxis_title="PLN",
-            hovermode="x unified",
-            margin=dict(l=20, r=20, t=40, b=20),
+            margin=dict(l=20, r=20, t=44, b=20),
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         )
-        st.plotly_chart(fig, use_container_width=True, theme="streamlit", key="plot_compound")
+        style_plotly_chart(
+            fig,
+            title=f"Prognoza: {years} lat, {interest_rate}% zysku, {inflation_rate}% inflacji",
+            height=420,
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig, use_container_width=True, theme=None, key="plot_compound")
 
 # ==========================================
 # ZAKŁADKA 2: MONTE CARLO
@@ -226,7 +241,7 @@ with tab2:
                                 go.Scatter(
                                     y=simulation_df[i],
                                     mode="lines",
-                                    line=dict(width=1, color="rgba(100, 100, 255, 0.2)"),
+                                    line=dict(width=1, color="rgba(59, 130, 246, 0.16)"),
                                     showlegend=False,
                                     hoverinfo="skip",
                                 )
@@ -238,7 +253,7 @@ with tab2:
                                 y=mean_path,
                                 mode="lines",
                                 name="Średnia Oczekiwana",
-                                line=dict(width=4, color="#D4AF37"),
+                                line=dict(width=3.5, color="#D4AF37"),
                             )
                         )
                         fig_mc.add_annotation(
@@ -247,6 +262,11 @@ with tab2:
                             text=f"Start: {last_price:.2f}",
                             showarrow=True,
                             arrowhead=1,
+                            arrowcolor="#D4AF37",
+                            bgcolor="#0F172A",
+                            bordercolor="#D4AF37",
+                            borderwidth=1,
+                            font=dict(color="#F8FAFC"),
                         )
                         final_mean = float(mean_path.iloc[-1])
                         fig_mc.add_annotation(
@@ -255,16 +275,25 @@ with tab2:
                             text=f"Średnia: {final_mean:.2f}",
                             showarrow=True,
                             arrowhead=1,
-                            ax=20,
+                            arrowcolor="#D4AF37",
+                            ax=-20,
+                            bgcolor="#0F172A",
+                            bordercolor="#D4AF37",
+                            borderwidth=1,
+                            font=dict(color="#F8FAFC"),
                         )
 
                         fig_mc.update_layout(
-                            title=f"Wizualizacja Ścieżek dla {ticker} ({days_int} dni)",
                             xaxis_title="Dni w przyszłość",
                             yaxis_title="Cena Symulowana",
-                            margin=dict(l=20, r=20, t=40, b=20),
+                            margin=dict(l=20, r=20, t=44, b=20),
                         )
-                        st.plotly_chart(fig_mc, use_container_width=True, theme="streamlit", key="plot_montecarlo")
+                        style_plotly_chart(
+                            fig_mc,
+                            title=f"Wizualizacja Ścieżek dla {ticker} ({days_int} dni)",
+                            height=420,
+                        )
+                        st.plotly_chart(fig_mc, use_container_width=True, theme=None, key="plot_montecarlo")
 
                     st.subheader(
                         "📊 Analiza Ryzyka (Wynik za N dni)",

@@ -40,9 +40,23 @@ from src.xtb_importer import (
     parse_xtb_csv_bytes,
     parse_xtb_excel_bytes,
 )
+from src.ui import (
+    ASSET_COLOR_MAP,
+    CHART_COLORS,
+    apply_app_theme,
+    apply_column_style,
+    render_page_header,
+    style_plotly_chart,
+    style_signed_pnl,
+)
 
-st.set_page_config(page_title="Mój Portfel", layout="wide")
-st.title("💼 Mój Portfel Inwestycyjny")
+st.set_page_config(page_title="Mój Portfel", layout="wide", page_icon="💼")
+apply_app_theme()
+render_page_header(
+    "Mój Portfel Inwestycyjny",
+    "Akcje, ETF-y, obligacje skarbowe, krzywa kapitału XIRR / TWR / PME oraz zarządzanie koszykami",
+    badge="PORTFEL",
+)
 render_sidebar_profile()
 
 db = PortfolioDB()
@@ -795,7 +809,9 @@ with tab_overview:
                                 y=s_port.values,
                                 mode="lines",
                                 name="Wartość Portfela (PLN)",
-                                line=dict(color="#D4AF37", width=3),
+                                fill="tozeroy",
+                                fillcolor="rgba(16, 185, 129, 0.12)",
+                                line=dict(color="#10B981", width=2.8),
                             )
                         )
                         s_cap = hist_view["Wpłacony Kapitał (PLN)"].dropna()
@@ -805,7 +821,7 @@ with tab_overview:
                                 y=s_cap.values,
                                 mode="lines",
                                 name="Wpłacony Kapitał (PLN)",
-                                line=dict(color="#EF553B", width=2, dash="dash"),
+                                line=dict(color="#F43F5E", width=2, dash="dash"),
                             )
                         )
                         if bench_ticker and hist_view["Benchmark (PLN)"].notna().any():
@@ -816,7 +832,7 @@ with tab_overview:
                                     y=s_bench.values,
                                     mode="lines",
                                     name=f"Symulacja {bench_label}",
-                                    line=dict(color="#636EFA", width=2, dash="dot"),
+                                    line=dict(color="#3B82F6", width=2, dash="dot"),
                                 )
                             )
                         y_title = "Wartość w PLN"
@@ -831,7 +847,7 @@ with tab_overview:
                                     y=rebased_port_twr.values,
                                     mode="lines",
                                     name="Twój Portfel (TWR %)",
-                                    line=dict(color="#00CC96", width=3),
+                                    line=dict(color="#10B981", width=2.8),
                                 )
                             )
                         if bench_ticker and hist_view["Benchmark TWR (%)"].notna().any():
@@ -844,25 +860,23 @@ with tab_overview:
                                         y=rebased_b.values,
                                         mode="lines",
                                         name=f"{bench_label} (%)",
-                                        line=dict(color="#636EFA", width=2, dash="dash"),
+                                        line=dict(color="#3B82F6", width=2, dash="dash"),
                                     )
                                 )
                         y_title = "Stopa zwrotu (%)"
 
                     fig_hist.update_layout(
                         margin=dict(l=10, r=10, t=10, b=10),
-                        height=360,
                         xaxis_title="",
                         yaxis_title=y_title,
-                        hovermode="x unified",
-                        xaxis=dict(showgrid=False),
-                        yaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.1)"),
                         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                     )
+                    style_plotly_chart(fig_hist, height=370, hovermode="x unified")
                     chart_key = f"equity_curve_{chart_mode}_{bench_label}_{range_choice}"
                     st.plotly_chart(
                         fig_hist,
                         use_container_width=True,
+                        theme=None,
                         key=chart_key,
                     )
                 else:
@@ -874,26 +888,36 @@ with tab_overview:
         with c1:
             with st.container(border=True):
                 st.subheader("📊 Struktura Portfela")
-                fig1 = px.pie(df_grouped, values="Wartość (PLN)", names="Nazwa", hole=0.4)
-                st.plotly_chart(fig1, use_container_width=True, key="wykres_struktura")
+                fig1 = px.pie(
+                    df_grouped,
+                    values="Wartość (PLN)",
+                    names="Nazwa",
+                    hole=0.52,
+                    color_discrete_sequence=CHART_COLORS,
+                )
+                fig1.update_layout(
+                    margin=dict(l=10, r=10, t=10, b=10),
+                    legend=dict(orientation="h", yanchor="top", y=-0.05, xanchor="center", x=0.5),
+                )
+                style_plotly_chart(fig1, height=340, is_pie=True)
+                st.plotly_chart(fig1, use_container_width=True, theme=None, key="wykres_struktura")
         with c2:
             with st.container(border=True):
                 st.subheader("🛡️ Alokacja Ryzyka")
-                color_map = {
-                    "📈 Akcje / ETF": "#636EFA",
-                    "🏦 Obligacje / Bezpieczne": "#00CC96",
-                    "🥇 Surowce / Złoto": "#FFD700",
-                    "🪙 Krypto": "#FFA15A",
-                }
                 fig2 = px.pie(
                     df.groupby("Kategoria")["Wartość (PLN)"].sum().reset_index(),
                     values="Wartość (PLN)",
                     names="Kategoria",
-                    hole=0.4,
+                    hole=0.52,
                     color="Kategoria",
-                    color_discrete_map=color_map,
+                    color_discrete_map=ASSET_COLOR_MAP,
                 )
-                st.plotly_chart(fig2, use_container_width=True, key="wykres_alokacja")
+                fig2.update_layout(
+                    margin=dict(l=10, r=10, t=10, b=10),
+                    legend=dict(orientation="h", yanchor="top", y=-0.05, xanchor="center", x=0.5),
+                )
+                style_plotly_chart(fig2, height=340, is_pie=True)
+                st.plotly_chart(fig2, use_container_width=True, theme=None, key="wykres_alokacja")
 
         # --- DOLNA SEKCJA (RANKING + TABELA) ---
         st.markdown("---")
@@ -916,23 +940,14 @@ with tab_overview:
         with col_right:
             st.subheader("📋 Szczegóły Portfela")
             with st.container(border=True):
-                def color_profit(val):
-                    if isinstance(val, (int, float)):
-                        if val > 0:
-                            return "color: #00CC96; font-weight: bold;"
-                        elif val < 0:
-                            return "color: #EF553B; font-weight: bold;"
-                    return "color: gray;"
-
                 display_df = df_grouped[
                     ["Nazwa", "Kategoria", "Wartość (PLN)", "Zysk (PLN)", "Zysk (%)"]
                 ].copy()
-                try:
-                    styled_df = display_df.style.map(color_profit, subset=["Zysk (PLN)", "Zysk (%)"])
-                except AttributeError:
-                    styled_df = display_df.style.applymap(color_profit, subset=["Zysk (PLN)", "Zysk (%)"])
-
-                styled_df = styled_df.format(
+                styled_df = apply_column_style(
+                    display_df.style,
+                    style_signed_pnl,
+                    subset=["Zysk (PLN)", "Zysk (%)"],
+                ).format(
                     {
                         "Wartość (PLN)": "{:,.2f} zł",
                         "Zysk (PLN)": "{:+,.2f} zł",
