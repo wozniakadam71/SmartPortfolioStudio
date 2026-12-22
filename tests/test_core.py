@@ -186,5 +186,60 @@ class TestDataHelpers(unittest.TestCase):
         self.assertLess(val_matured, 1110.0)
 
 
+class TestPortfolioBulkDelete(unittest.TestCase):
+    def test_delete_positions_by_ids(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = PortfolioDB(os.path.join(tmpdir, "bulk.db"))
+            db.add_position("AAPL", 2.0, 180.0, currency="USD", fx_rate=4.0)
+            db.add_position("XTB.WA", 5.0, 70.0, currency="PLN", fx_rate=1.0)
+            db.add_position("GC=F", 0.5, 0.0, currency="PLN", fx_rate=1.0)
+            df_all = db.get_portfolio()
+            eq_ids = [
+                int(r["id"])
+                for _, r in df_all.iterrows()
+                if assign_category(str(r["ticker"])) == "📈 Akcje / ETF"
+            ]
+            self.assertEqual(len(eq_ids), 2)
+            removed = db.delete_positions_by_ids(eq_ids)
+            self.assertEqual(removed, 2)
+            remaining = db.get_portfolio()
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(str(remaining.iloc[0]["ticker"]), "GC=F")
+
+    def test_validate_and_restore_backup_bytes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_path = os.path.join(tmpdir, "source.db")
+            dst_path = os.path.join(tmpdir, "target.db")
+            other_path = os.path.join(tmpdir, "other.db")
+
+            src_db = PortfolioDB(src_path)
+            src_db.add_position("NVDA", 1.0, 120.0, currency="USD", fx_rate=4.0)
+            with open(src_path, "rb") as fh:
+                valid_bytes = fh.read()
+
+            # Niepoprawne bajty
+            ok_bad, _ = PortfolioDB.validate_backup_bytes(b"not a sqlite file")
+            self.assertFalse(ok_bad)
+
+            # Poprawny SQLite bez tabeli portfolio
+            with closing(sqlite3.connect(other_path)) as conn:
+                conn.execute("CREATE TABLE dummy (id INTEGER)")
+                conn.commit()
+            with open(other_path, "rb") as fh:
+                other_bytes = fh.read()
+            ok_other, _ = PortfolioDB.validate_backup_bytes(other_bytes)
+            self.assertFalse(ok_other)
+
+            # Przywrócenie do istniejącej bazy tworzy .before_restore.bak
+            dst_db = PortfolioDB(dst_path)
+            dst_db.add_position("AAPL", 5.0, 180.0, currency="USD", fx_rate=4.0)
+            ok_res, _ = dst_db.restore_from_bytes(valid_bytes)
+            self.assertTrue(ok_res)
+            self.assertTrue(os.path.exists(f"{dst_path}.before_restore.bak"))
+            restored_df = dst_db.get_portfolio()
+            self.assertEqual(len(restored_df), 1)
+            self.assertEqual(str(restored_df.iloc[0]["ticker"]), "NVDA")
+
+
 if __name__ == "__main__":
     unittest.main()

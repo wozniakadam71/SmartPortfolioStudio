@@ -21,6 +21,7 @@ from src.config import (
     DEFAULT_USER_NAME,
     DEFAULT_USER_ROLE,
     PORTFOLIO_BENCHMARKS,
+    assign_category,
     format_asset_name,
 )
 from src.data import (
@@ -36,9 +37,12 @@ from src.data import (
 )
 from src.database import PortfolioDB
 from src.performance import build_equity_curve, build_monthly_returns_table
+from src.geo_xray import calculate_geo_xray
+from src.report_generator import generate_investor_report_html
 from src.taxes import ACCOUNT_OPTIONS
 from src.xtb_importer import (
     filter_duplicate_xtb_rows,
+    inspect_xlsx_structure,
     parse_xtb_csv_bytes,
     parse_xtb_excel_bytes,
 )
@@ -341,12 +345,17 @@ elif mode == "🏦 Obligacje (Skarbowe)":
 # 3. ZŁOTO
 elif mode == "🥇 Złoto (Gramy)":
     with st.sidebar.form("add_gold"):
-        weight_g = st.number_input("Waga (Gramy)", min_value=1.0, step=1.0)
-        buy_cost_total = st.number_input("Koszt całkowity (PLN)", min_value=1.0)
-        buy_date = st.date_input("Data zakupu", datetime.now().date())
+        weight_g = st.number_input("Waga (Gramy)", min_value=0.1, value=1.0, step=0.5)
+        buy_cost_total = st.number_input(
+            "Koszt całkowity (PLN, 0 = prezent / darowizna)",
+            min_value=0.0,
+            value=0.0,
+            step=100.0,
+        )
+        buy_date = st.date_input("Data zakupu / otrzymania", datetime.now().date())
         if st.form_submit_button("Dodaj Złoto"):
             oz_qty = weight_g / 31.1034768
-            price_per_oz_pln = buy_cost_total / oz_qty
+            price_per_oz_pln = (buy_cost_total / oz_qty) if buy_cost_total > 0 else 0.0
             ts_str = buy_date.strftime("%Y-%m-%d 12:00:00")
             db.add_position(
                 "GC=F",
@@ -471,10 +480,26 @@ elif mode == "📥 Import z XTB (XLSX / CSV)":
             n_sell = sum(1 for r in new_rows if r["tx_type"] == "SELL")
             n_div = sum(1 for r in new_rows if r["tx_type"] == "DIVIDEND")
 
-            st.sidebar.success(
-                f"Nowe: **{len(new_rows)}** (`BUY`: {n_buy}, `SELL`: {n_sell}, `DIV`: {n_div})\n\n"
-                f"Pominięte duplikaty: **{skipped_count}**"
-            )
+            if len(parsed_rows) == 0:
+                st.sidebar.warning(
+                    "Nie wykryto transakcji w tym pliku XTB. "
+                    "To nie oznacza duplikatów — prawdopodobnie raport ma inne nazwy arkuszy lub kolumn."
+                )
+                if fname.endswith(".xlsx"):
+                    try:
+                        diag = inspect_xlsx_structure(raw_bytes)
+                        with st.sidebar.expander("🔍 Wykryte arkusze i nagłówki"):
+                            for d in diag:
+                                st.markdown(f"**{d['sheet']}** ({d['row_count']} wierszy)")
+                                for sh in d["sample_headers"]:
+                                    st.caption(sh)
+                    except Exception:
+                        pass
+            else:
+                st.sidebar.success(
+                    f"Nowe: **{len(new_rows)}** (`BUY`: {n_buy}, `SELL`: {n_sell}, `DIV`: {n_div})\n\n"
+                    f"Pominięte duplikaty: **{skipped_count}**"
+                )
 
             if new_rows:
                 with st.sidebar.expander("👀 Podgląd nowych operacji"):
@@ -547,6 +572,11 @@ elif mode == "📥 Import z XTB (XLSX / CSV)":
 # --- WSPÓLNE DANE ---
 df = get_valued_portfolio()
 forecast_cpi, forecast_nbp = get_macro_assumptions()
+
+perf_for_report = None
+geo_xray_res = calculate_geo_xray(df) if not df.empty else None
+bonds_eval_rows_for_report: list[dict] = []
+events_for_report = pd.DataFrame()
 
 tab_overview, tab_bonds, tab_settings = st.tabs(
     ["📊 Przegląd Portfela", "🏦 Obligacje Skarbowe", "⚙️ Koszyki i Ustawienia"]
@@ -758,6 +788,7 @@ with tab_overview:
             if perf_error:
                 st.error(f"Szczegóły błędu: {perf_error}")
             elif perf is not None:
+                perf_for_report = perf
                 # --- KPI EFEKTYWNOŚCI ---
                 p1, p2, p3, p4 = st.columns(4)
                 with p1:
@@ -992,13 +1023,20 @@ with tab_overview:
                         path=[px.Constant("Portfel"), "Kategoria", "Nazwa"],
                         values="Wartość (PLN)",
                         color="Zysk (%)",
+                        custom_data=["Zysk (%)"],
                         color_continuous_scale=["#F43F5E", "#1E293B", "#10B981"],
                         color_continuous_midpoint=0.0,
                         range_color=[-max_abs, max_abs],
                     )
+                    if priv_port:
+                        t_template = "<b>%{label}</b><br>%{percentRoot:.1%}<br>%{customdata[0]:+.1f}%"
+                        h_template = "<b>%{label}</b><br>Udział: %{percentRoot:.1%}<br>Wynik: %{customdata[0]:+.2f}%<extra></extra>"
+                    else:
+                        t_template = "<b>%{label}</b><br>%{value:,.0f} zł<br>%{customdata[0]:+.1f}%"
+                        h_template = "<b>%{label}</b><br>Wartość: %{value:,.2f} zł<br>Wynik: %{customdata[0]:+.2f}%<extra></extra>"
                     fig_tree.update_traces(
-                        texttemplate="<b>%{label}</b><br>%{value:,.0f} zł<br>%{color:+.1f}%",
-                        hovertemplate="<b>%{label}</b><br>Wartość: %{value:,.2f} zł<br>Wynik: %{color:+.2f}%<extra></extra>",
+                        texttemplate=t_template,
+                        hovertemplate=h_template,
                         marker=dict(line=dict(color="#0B0F17", width=2)),
                     )
                     fig_tree.update_layout(margin=dict(l=6, r=6, t=10, b=6))
@@ -1032,17 +1070,135 @@ with tab_overview:
                             ],
                             textposition="auto",
                             textfont=dict(color="#F8FAFC"),
+                            cliponaxis=False,
                             hovertemplate="<b>%{y}</b><br>Wartość: %{x:,.2f} zł<extra></extra>",
                         )
                     )
                     fig_fx.update_layout(
-                        margin=dict(l=10, r=20, t=10, b=10),
+                        margin=dict(l=10, r=24, t=10, b=40),
                         xaxis_title="Wartość (PLN)",
                         yaxis_title="",
                     )
                     style_plotly_chart(fig_fx, height=340)
                     st.plotly_chart(fig_fx, use_container_width=True, theme=None, key="wykres_waluty")
                     st.caption("ℹ️ Wskazuje walutę notowania aktywa (dla ETF-ów zagranicznych na LSE/Xetra: USD lub EUR).")
+
+        # --- GEOGRAFICZNY X-RAY (MAPA ŚWIATA + REGIONY) ---
+        if geo_xray_res and geo_xray_res["total_pln"] > 0:
+            st.markdown("---")
+            st.subheader("🌍 Geograficzny „X-Ray” Portfela (Mapa Świata)")
+            g_col_map, g_col_reg = st.columns([1.45, 1.15])
+            with g_col_map:
+                with st.container(border=True):
+                    countries_df = geo_xray_res["countries_df"]
+                    if countries_df.empty:
+                        st.info("Twój portfel zawiera wyłącznie aktywa globalne (złoto / krypto) bez przypisania do krajów.")
+                    else:
+                        hover_vals = (
+                            ["••••" for _ in countries_df["Wartość (PLN)"]]
+                            if priv_port
+                            else [f"{v:,.0f} zł" for v in countries_df["Wartość (PLN)"]]
+                        )
+                        c_map_df = countries_df.copy()
+                        c_map_df["Wartość_txt"] = hover_vals
+                        fig_geo = px.choropleth(
+                            c_map_df,
+                            locations="ISO3",
+                            locationmode="ISO-3",
+                            color="Udział (%)",
+                            hover_name="Kraj",
+                            custom_data=["Region", "Wartość_txt", "Udział (%)"],
+                            color_continuous_scale=["#131926", "#1D4ED8", "#3B82F6", "#D4AF37", "#F5C542"],
+                        )
+                        fig_geo.update_traces(
+                            hovertemplate=(
+                                "<b>%{hovertext}</b><br>"
+                                "Region: %{customdata[0]}<br>"
+                                "Wartość: %{customdata[1]}<br>"
+                                "Udział w portfelu: <b>%{customdata[2]:.1f}%</b><extra></extra>"
+                            ),
+                            marker_line_color="#0B0F17",
+                            marker_line_width=0.6,
+                        )
+                        fig_geo.update_geos(
+                            showframe=False,
+                            showcoastlines=True,
+                            coastlinecolor="rgba(148, 163, 184, 0.25)",
+                            showland=True,
+                            landcolor="#151C2C",
+                            showocean=True,
+                            oceancolor="#0B0F17",
+                            showcountries=True,
+                            countrycolor="rgba(148, 163, 184, 0.16)",
+                            bgcolor="rgba(0,0,0,0)",
+                            projection_type="natural earth",
+                        )
+                        fig_geo.update_layout(
+                            margin=dict(l=0, r=0, t=8, b=0),
+                            coloraxis_colorbar=dict(
+                                title="Udział %",
+                                thickness=12,
+                                len=0.72,
+                                tickfont=dict(color="#94A3B8"),
+                            ),
+                        )
+                        style_plotly_chart(fig_geo, height=380, is_heatmap=True)
+                        st.plotly_chart(fig_geo, use_container_width=True, theme=None, key="wykres_geo_map")
+
+            with g_col_reg:
+                with st.container(border=True):
+                    st.markdown("##### 📊 Podział na regiony")
+                    reg_df = geo_xray_res["regions_df"].sort_values("Udział (%)", ascending=True).copy()
+                    short_region_map = {
+                        "🇺🇸 Ameryka Północna": "🇺🇸 Ameryka Płn.",
+                        "🇵🇱 Polska": "🇵🇱 Polska",
+                        "🇪🇺 Europa (bez PL)": "🇪🇺 Europa",
+                        "🌏 Azja i Pacyfik": "🌏 Azja i Pacyfik",
+                        "🌍 Rynki Wschodzące / Inne": "🌍 Rynki Wsch.",
+                        "🌐 Globalne (Złoto / Krypto)": "🌐 Złoto / Krypto",
+                    }
+                    reg_df["ShortRegion"] = reg_df["Region"].map(lambda r: short_region_map.get(str(r), str(r)))
+                    reg_colors = ["#3B82F6", "#10B981", "#D4AF37", "#A78BFA", "#F59E0B", "#06B6D4"]
+                    fig_reg = go.Figure(
+                        go.Bar(
+                            x=reg_df["Udział (%)"],
+                            y=reg_df["ShortRegion"],
+                            customdata=reg_df["Region"],
+                            orientation="h",
+                            marker=dict(
+                                color=[reg_colors[i % len(reg_colors)] for i in range(len(reg_df))],
+                                line=dict(color="#0B0F17", width=1),
+                            ),
+                            text=[
+                                f"{pct:.1f}%" if priv_port else f"{pct:.1f}% ({val:,.0f} zł)"
+                                for pct, val in zip(reg_df["Udział (%)"], reg_df["Wartość (PLN)"])
+                            ],
+                            textposition="auto",
+                            textfont=dict(color="#F8FAFC"),
+                            cliponaxis=False,
+                            hovertemplate="<b>%{customdata}</b><br>Udział: %{x:.1f}%<extra></extra>",
+                        )
+                    )
+                    fig_reg.update_layout(
+                        margin=dict(l=10, r=28, t=10, b=44),
+                        xaxis_title="Udział w portfelu (%)",
+                        yaxis_title="",
+                    )
+                    style_plotly_chart(fig_reg, height=320)
+                    st.plotly_chart(fig_reg, use_container_width=True, theme=None, key="wykres_geo_regions")
+
+                    top_list = geo_xray_res["countries_df"].head(5)
+                    if not top_list.empty:
+                        top_summary = " · ".join(
+                            f"**{r['Kraj']}** {r['Udział (%)']:.1f}%"
+                            for _, r in top_list.iterrows()
+                        )
+                        st.caption(f"🏆 Top kraje: {top_summary}")
+                    if geo_xray_res["etf_lookthrough_count"] > 0:
+                        st.caption(
+                            f"🔍 Rozbito automatycznie skład geograficzny dla "
+                            f"**{geo_xray_res['etf_lookthrough_count']}** ETF-ów (przybliżony look-through)."
+                        )
 
         # --- DOLNA SEKCJA (RANKING + TABELA) ---
         st.markdown("---")
@@ -1134,9 +1290,9 @@ with tab_overview:
                             key=f"edit_qty_{pos_id}",
                         )
                         new_price = st.number_input(
-                            "Cena / kwota brutto",
-                            min_value=0.0001,
-                            value=max(0.0001, float(selected_row["avg_price"])),
+                            "Cena / kwota brutto (0 = prezent / darowizna)",
+                            min_value=0.0,
+                            value=max(0.0, float(selected_row["avg_price"])),
                             format="%.4f",
                             key=f"edit_price_{pos_id}",
                         )
@@ -1187,6 +1343,34 @@ with tab_overview:
                         db.delete_position(pos_id)
                         clear_portfolio_caches()
                         st.success("Usunięto pomyślnie!")
+                        st.rerun()
+
+                # --- SZYBKIE CZYSZCZENIE SAMYCH AKCJI / ETF POD NOWY IMPORT XTB ---
+                equity_rows_df = raw_manage_df[
+                    raw_manage_df["ticker"].apply(lambda t: assign_category(str(t)) == "📈 Akcje / ETF")
+                ]
+                if not equity_rows_df.empty:
+                    st.markdown("---")
+                    st.markdown("##### 🧹 Wyczyść wszystkie pozycje Akcje / ETF (pod czysty import XTB)")
+                    eq_tickers = sorted({str(t) for t in equity_rows_df["ticker"].dropna()})
+                    eq_ids = [int(i) for i in equity_rows_df["id"].tolist()]
+                    st.warning(
+                        f"Znaleziono **{len(eq_ids)}** operacji z klasy **📈 Akcje / ETF** "
+                        f"({', '.join(eq_tickers)}). "
+                        "Usunięcie **nie ruszy** 🥇 Złota (`GC=F`), 🪙 Krypto ani 🏦 Obligacji Skarbowych."
+                    )
+                    confirm_bulk_eq = st.checkbox(
+                        "Potwierdzam usunięcie wszystkich operacji Akcje / ETF (mam kopię portfolio.db)",
+                        key="confirm_bulk_delete_equities",
+                    )
+                    if st.button(
+                        f"🧹 Usuń wszystkie pozycje Akcje / ETF ({len(eq_ids)})",
+                        disabled=not confirm_bulk_eq,
+                        key="btn_bulk_delete_equities",
+                    ):
+                        removed = db.delete_positions_by_ids(eq_ids)
+                        clear_portfolio_caches()
+                        st.success(f"Usunięto {removed} operacji Akcje / ETF. Możesz teraz zrobić czysty import z XTB!")
                         st.rerun()
 
 # ==========================================
@@ -1312,6 +1496,7 @@ with tab_bonds:
                 )
 
         # --- TABELA SERII ---
+        bonds_eval_rows_for_report = list(eval_rows)
         st.markdown("##### 📋 Twoje Serie Obligacji")
         bonds_table = pd.DataFrame(eval_rows).drop(columns=["ID"])
         st.dataframe(
@@ -1379,6 +1564,7 @@ with tab_bonds:
             forecast_cpi=new_cpi,
             forecast_nbp=new_nbp,
         )
+        events_for_report = events_df.copy()
         if events_df.empty:
             st.info("Brak nadchodzących wypłat odsetek, zmian okresu lub wykupów w najbliższych 12 miesiącach.")
         else:
@@ -1720,11 +1906,105 @@ with tab_settings:
             st.toast("Cel finansowy zapisany!", icon="🎯")
             st.rerun()
 
+    st.markdown("---")
+    st.markdown("#### 📄 Miesięczny Raport Inwestora (HTML / PDF)")
+    with st.container(border=True):
+        st.caption(
+            "Generuje elegancki, samodzielny raport offline ze stanem portfela, XIRR/TWR, "
+            "alokacją klas/walut/regionów oraz obligacjami. Otwórz pobrany plik w przeglądarce "
+            "i użyj **Ctrl+P → Zapisz jako PDF**."
+        )
+        if not df.empty:
+            rep_user_name = db.get_setting("user_name", DEFAULT_USER_NAME) or DEFAULT_USER_NAME
+            rep_user_role = db.get_setting("user_role", DEFAULT_USER_ROLE) or DEFAULT_USER_ROLE
+            report_html_tab = generate_investor_report_html(
+                user_name=rep_user_name,
+                user_role=rep_user_role,
+                valued_df=df,
+                perf=perf_for_report,
+                bonds_eval_rows=bonds_eval_rows_for_report,
+                events_df=events_for_report,
+                geo_xray=geo_xray_res,
+                privacy_mode=is_privacy_mode(),
+            )
+            st.download_button(
+                label="📄 Pobierz Raport Inwestora (.html / do druku PDF)",
+                data=report_html_tab.encode("utf-8"),
+                file_name=f"raport_portfela_{datetime.now().strftime('%Y-%m-%d')}.html",
+                mime="text/html",
+                key="download_report_tab",
+            )
+        else:
+            st.info("Dodaj pierwsze pozycje do portfela, aby wygenerować raport.")
+
+    st.markdown("---")
+    st.markdown("#### ♻️ Przywracanie kopii zapasowej (`portfolio.db`)")
+    with st.container(border=True):
+        st.caption(
+            "Wgraj wcześniej pobrany plik kopii `portfolio.db`, aby odtworzyć portfel "
+            "lub przenieść go na inny komputer. Przed nadpisaniem aplikacja automatycznie "
+            "zapisze aktualny plik jako `portfolio.db.before_restore.bak`."
+        )
+        uploaded_bak = st.file_uploader(
+            "Wgraj plik kopii bazy (.db)",
+            type=["db", "sqlite", "sqlite3"],
+            key="restore_db_uploader",
+        )
+        if uploaded_bak is not None:
+            bak_bytes = uploaded_bak.getvalue()
+            is_valid, val_msg = PortfolioDB.validate_backup_bytes(bak_bytes)
+            if not is_valid:
+                st.error(f"Nieprawidłowy plik kopii: {val_msg}")
+            else:
+                st.warning(
+                    "Plik przeszedł walidację SQLite. Przywrócenie zastąpi bieżące dane "
+                    "(dotychczasowa baza zostanie zachowana jako `.before_restore.bak`)."
+                )
+                confirm_restore = st.checkbox(
+                    "Potwierdzam przywrócenie bazy z wgranego pliku",
+                    key="confirm_restore_db_cb",
+                )
+                if st.button(
+                    "♻️ Przywróć bazę z kopii",
+                    disabled=not confirm_restore,
+                    type="primary",
+                    key="btn_restore_db",
+                ):
+                    ok_r, msg_r = db.restore_from_bytes(bak_bytes)
+                    if ok_r:
+                        clear_portfolio_caches()
+                        st.success(msg_r)
+                        st.rerun()
+                    else:
+                        st.error(msg_r)
+
 # --- EXPORT I KOPIA BAZY ---
 st.sidebar.markdown("---")
 st.sidebar.header("💾 Bezpieczeństwo")
 
 if not df.empty:
+    try:
+        rep_user_name = db.get_setting("user_name", DEFAULT_USER_NAME) or DEFAULT_USER_NAME
+        rep_user_role = db.get_setting("user_role", DEFAULT_USER_ROLE) or DEFAULT_USER_ROLE
+        report_html_sb = generate_investor_report_html(
+            user_name=rep_user_name,
+            user_role=rep_user_role,
+            valued_df=df,
+            perf=perf_for_report,
+            bonds_eval_rows=bonds_eval_rows_for_report,
+            events_df=events_for_report,
+            geo_xray=geo_xray_res,
+            privacy_mode=is_privacy_mode(),
+        )
+        st.sidebar.download_button(
+            label="📄 Raport Inwestora (.html / PDF)",
+            data=report_html_sb.encode("utf-8"),
+            file_name=f"raport_portfela_{datetime.now().strftime('%Y-%m-%d')}.html",
+            mime="text/html",
+            key="download_report_sb",
+        )
+    except Exception:
+        pass
     export_df = df[
         ["Nazwa", "ticker", "Kategoria", "quantity", "Waluta", "Koszt (PLN)", "Wartość (PLN)", "Wartość netto (PLN)", "Zysk (PLN)", "Zysk (%)"]
     ].copy()

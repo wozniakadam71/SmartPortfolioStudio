@@ -15,6 +15,7 @@ env/
 
 # Local databases & cache (private portfolio data!)
 *.db
+*.bak
 *.sqlite
 *.sqlite3
 data_cache/

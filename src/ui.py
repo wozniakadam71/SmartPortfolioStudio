@@ -515,16 +515,18 @@ def style_plotly_chart(
             showgrid=False,
             linecolor="rgba(148,163,184,0.18)",
             tickfont=dict(color="#94A3B8"),
+            automargin=True,
         )
         fig.update_yaxes(
             showgrid=True,
             gridcolor="rgba(148,163,184,0.12)",
             zerolinecolor="rgba(148,163,184,0.22)",
             tickfont=dict(color="#94A3B8"),
+            automargin=True,
         )
     elif is_heatmap:
-        fig.update_xaxes(showgrid=False, tickfont=dict(color="#E2E8F0"))
-        fig.update_yaxes(showgrid=False, tickfont=dict(color="#E2E8F0"))
+        fig.update_xaxes(showgrid=False, tickfont=dict(color="#E2E8F0"), automargin=True)
+        fig.update_yaxes(showgrid=False, tickfont=dict(color="#E2E8F0"), automargin=True)
 
     if is_pie:
         fig.update_traces(

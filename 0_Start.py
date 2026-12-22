@@ -78,10 +78,58 @@ st.markdown("#### 💼 Przegląd Twojego Portfela")
 if valued_err:
     st.error(f"Nie udało się załadować portfela: {valued_err}")
 elif valued_df is None or valued_df.empty:
-    st.info(
-        "Twój portfel jest jeszcze pusty. Przejdź do modułu **💼 Portfel** w menu po lewej, "
-        "aby dodać pierwsze akcje, ETF-y lub obligacje skarbowe."
-    )
+    with st.container(border=True):
+        st.markdown("#### 👋 Pierwsze kroki — skonfiguruj swój portfel")
+        st.caption(
+            "Wszystkie bazy danych (`portfolio.db` i `watchlist.db`) zostały już automatycznie utworzone lokalnie. "
+            "Ustaw swoje imię i cel majątkowy, a następnie zaimportuj plik z XTB lub dodaj pierwszą pozycję ręcznie."
+        )
+        cur_onboard_name = db.get_setting("user_name", "Inwestor") or "Inwestor"
+        cur_onboard_goal_raw = db.get_setting("portfolio_goal_pln", "100000")
+        try:
+            cur_onboard_goal = float(str(cur_onboard_goal_raw).replace(",", ".").strip())
+        except (ValueError, TypeError):
+            cur_onboard_goal = 100000.0
+
+        with st.form("onboarding_quick_setup"):
+            oc1, oc2, oc3 = st.columns([1.2, 1.2, 0.8])
+            with oc1:
+                ob_name = st.text_input("Twoje imię / pseudonim:", value=cur_onboard_name)
+            with oc2:
+                ob_goal = st.number_input(
+                    "Cel majątkowy (PLN, 0 = ukryj pasek):",
+                    min_value=0.0,
+                    value=max(0.0, cur_onboard_goal),
+                    step=5000.0,
+                    format="%.0f",
+                )
+            with oc3:
+                st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                ob_save = st.form_submit_button("💾 Zapisz", type="primary", use_container_width=True)
+            if ob_save:
+                db.set_setting("user_name", ob_name.strip() or "Inwestor")
+                db.set_setting("portfolio_goal_pln", f"{float(ob_goal):.2f}")
+                st.toast("Zapisano ustawienia startowe!", icon="✅")
+                st.rerun()
+
+        st.markdown("---")
+        sc_xtb, sc_man = st.columns(2)
+        with sc_xtb:
+            with st.container(border=True):
+                st.markdown("##### 📥 Masz konto w XTB?")
+                st.caption(
+                    "Wyeksportuj historię rachunku jako `.xlsx` (xStation → Historia → Eksport), "
+                    "a następnie w panelu bocznym strony *Portfel* wybierz **Import z XTB**."
+                )
+                st.page_link("pages/2_Portfel.py", label="🚀 Przejdź do Portfela (Import XTB)", use_container_width=True)
+        with sc_man:
+            with st.container(border=True):
+                st.markdown("##### 🏦 Dodaj pozycje ręcznie")
+                st.caption(
+                    "Wpisz akcje, ETF-y, krypto, złoto (w gramach, także darowizny z kosztem 0 zł) "
+                    "lub polskie obligacje skarbowe (`OTS/ROR/DOR/TOS/COI/EDO`)."
+                )
+                st.page_link("pages/2_Portfel.py", label="➕ Dodaj pierwszą pozycję", use_container_width=True)
 else:
     total_gross = float(valued_df["Wartość (PLN)"].sum())
     total_net = float(valued_df["Wartość netto (PLN)"].sum())

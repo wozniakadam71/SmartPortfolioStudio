@@ -16,7 +16,7 @@ from src.xtb_importer import (
 )
 
 
-def _build_minimal_xlsx(sheets: dict[str, list[list]]) -> bytes:
+def _build_minimal_xlsx(sheets: dict[str, list[list]], broken_dimension: bool = False) -> bytes:
     """Buduje poprawny plik .xlsx w pamięci przy użyciu stdlib zipfile (bez openpyxl)."""
     buf = io.BytesIO()
     sheet_names = list(sheets.keys())
@@ -83,11 +83,12 @@ def _build_minimal_xlsx(sheets: dict[str, list[list]]) -> bytes:
                         esc = str(val).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                         cells_xml.append(f'<c r="{ref}" t="inlineStr"><is><t>{esc}</t></is></c>')
                 rows_xml.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+            dim_xml = '<dimension ref="A1"/>' if broken_dimension else ""
             zf.writestr(
                 f"xl/worksheets/sheet{i + 1}.xml",
                 f'<?xml version="1.0" encoding="UTF-8"?>'
                 f'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-                f'<sheetData>{"".join(rows_xml)}</sheetData></worksheet>',
+                f'{dim_xml}<sheetData>{"".join(rows_xml)}</sheetData></worksheet>',
             )
     return buf.getvalue()
 
@@ -131,6 +132,128 @@ class TestXTBImporter(unittest.TestCase):
         sell_row = next(r for r in rows if r["tx_type"] == "SELL")
         self.assertEqual(sell_row["ticker"], "AAPL")
         self.assertAlmostEqual(sell_row["fee"], 1.5)
+
+    def test_parse_xtb_excel_polish_headers_and_leading_blank_col(self):
+        xlsx_bytes = _build_minimal_xlsx(
+            {
+                "Otwarte pozycje": [
+                    [None, "Raport XTB"],
+                    [None, "Symbol", "Typ", "Wolumen", "Czas otwarcia", "Cena otwarcia", "Prowizja"],
+                    [None, "XTB.PL", "KUP", 5, "2026-03-01 10:00:00", 70.0, 0.0],
+                    [None, "Razem", "", 5, "", "", 0.0],
+                ],
+                "Historia zamkniętych pozycji": [
+                    [None, "Symbol", "Typ", "Wolumen", "Czas otwarcia", "Cena otwarcia", "Czas zamknięcia", "Cena zamknięcia", "Prowizja"],
+                    [None, "CDR.PL", "KUP", 2, "2025-10-01 11:00:00", 150.0, "2026-04-01 14:00:00", 190.0, -2.5],
+                ],
+                "Operacje gotówkowe": [
+                    [None, "Typ", "Symbol", "Data", "Kwota"],
+                    [None, "Dywidenda", "XTB.PL", "2026-05-10 09:00:00", 25.0],
+                    [None, "Podatek od dywidendy", "XTB.PL", "2026-05-10 09:00:01", -4.75],
+                ],
+            }
+        )
+        rows = parse_xtb_excel_bytes(xlsx_bytes)
+        self.assertEqual(len(rows), 4)
+        types = [r["tx_type"] for r in rows]
+        self.assertEqual(types.count("BUY"), 2)
+        self.assertEqual(types.count("SELL"), 1)
+        self.assertEqual(types.count("DIVIDEND"), 1)
+        div_row = next(r for r in rows if r["tx_type"] == "DIVIDEND")
+        self.assertAlmostEqual(div_row["price"], 25.0)
+        self.assertAlmostEqual(div_row["tax_withheld"], 4.75)
+
+    def test_parse_xtb_excel_with_broken_dimension_a1(self):
+        xlsx_bytes = _build_minimal_xlsx(
+            {
+                "Open Positions": [
+                    ["Report header"],
+                    ["Symbol", "Type", "Volume", "Open time", "Open price", "Commission"],
+                    ["AAPL.US", "BUY", 3, "2026-06-01 12:00:00", 200.0, 0.0],
+                ],
+                "Closed Positions": [
+                    ["Symbol", "Type", "Volume", "Open time", "Open price", "Close time", "Close price", "Commission"],
+                    ["MSFT.US", "BUY", 1, "2025-01-01 10:00:00", 400.0, "2026-01-10 15:00:00", 450.0, 0.0],
+                ],
+                "Cash Operations": [
+                    ["Type", "Symbol", "Time", "Amount"],
+                    ["DIVIDEND", "AAPL.US", "2026-07-01 08:00:00", 12.0],
+                ],
+            },
+            broken_dimension=True,
+        )
+        rows = parse_xtb_excel_bytes(xlsx_bytes)
+        self.assertEqual(len(rows), 4)
+
+    def test_parse_xtb_excel_utc_time_and_summary_rows(self):
+        xlsx_bytes = _build_minimal_xlsx(
+            {
+                "Closed Positions": [
+                    ["Account number", 51791544],
+                    [
+                        "Instrument",
+                        "Ticker",
+                        "Category",
+                        "Type",
+                        "Volume",
+                        "Open Price",
+                        "Open Time (UTC)",
+                        "Close Price",
+                        "Close Time (UTC)",
+                        "Commission",
+                    ],
+                    [
+                        "FTSE All-World",
+                        "VWRA.UK",
+                        "ETF",
+                        "BUY",
+                        0.0483,
+                        136.56,
+                        "2025-03-12 08:00:55",
+                        136.8,
+                        "2025-04-25 07:04:45",
+                        0,
+                    ],
+                    ["Profit/loss", "", "", "", "", "", "", "", "", ""],
+                ],
+                "Cash Operations": [
+                    ["Type", "Instrument", "Ticker", "Category", "Time", "Amount"],
+                    ["Withholding tax", "XTB", "XTB.PL", "STOCK", "2026-06-24 05:50:32", -0.77],
+                    ["Dividend", "XTB", "XTB.PL", "STOCK", "2026-06-24 05:50:32", 4.07],
+                    ["Total", "", "", "", "", 3.3],
+                ],
+                "Open Positions": [
+                    [
+                        "Product",
+                        "Instrument/Position",
+                        "Ticker",
+                        "Category",
+                        "Type",
+                        "Volume",
+                        "Open price",
+                        "Open time (UTC)",
+                        "Open Commission",
+                    ],
+                    # Wiersz zbiorczy z pustym Type -> ma zostać pominięty
+                    ["My Trades", "Cyber_Folks", "CBF.PL", "STOCK", None, 5, 195.57, None, None],
+                    ["My Trades", "2909357597", "CBF.PL", None, "BUY", 2, 187.9, "2026-11-02 11:51:13", 0.0],
+                    ["My Trades", "2884115441", "CBF.PL", None, "BUY", 1.5, 195.9, "2026-10-20 07:00:24", 0.5],
+                ],
+            }
+        )
+        rows = parse_xtb_excel_bytes(xlsx_bytes)
+        self.assertEqual(len(rows), 5)  # 1 closed BUY + 1 closed SELL + 1 DIV + 2 open BUY
+        self.assertTrue(all(r["timestamp"] is not None for r in rows))
+        open_buys = [r for r in rows if r["source_sheet"] == "Open Positions"]
+        self.assertEqual(len(open_buys), 2)
+        self.assertEqual(open_buys[0]["timestamp"], "2026-11-02 11:51:13")
+        self.assertEqual(open_buys[1]["timestamp"], "2026-10-20 07:00:24")
+        self.assertAlmostEqual(open_buys[1]["fee"], 0.5)
+        closed_sell = next(r for r in rows if r["tx_type"] == "SELL")
+        self.assertEqual(closed_sell["timestamp"], "2025-04-25 07:04:45")
+        div_row = next(r for r in rows if r["tx_type"] == "DIVIDEND")
+        self.assertEqual(div_row["timestamp"], "2026-06-24 05:50:32")
+        self.assertAlmostEqual(div_row["tax_withheld"], 0.77)
 
     def test_parse_csv_and_deduplicate(self):
         csv_bytes = (

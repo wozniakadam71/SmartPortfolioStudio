@@ -1,6 +1,6 @@
 # Konfiguracja i stałe dla całej aplikacji
 
-DEFAULT_USER_NAME = "Adam"
+DEFAULT_USER_NAME = "Inwestor"
 DEFAULT_USER_ROLE = "Inwestor Detaliczny"
 
 PREDEFINED_TICKERS = [

@@ -1,6 +1,9 @@
 from contextlib import contextmanager
 import json
+import os
+import shutil
 import sqlite3
+import tempfile
 import pandas as pd
 
 from src.bonds import parse_legacy_bond_ticker
@@ -306,6 +309,55 @@ class PortfolioDB:
         with self._connect() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM portfolio WHERE id = ?", (position_id,))
+
+    def delete_positions_by_ids(self, position_ids: list[int]) -> int:
+        """Bezpiecznie usuwa wskazane rekordy z tabeli portfolio (nie rusza obligacji)."""
+        ids = [int(i) for i in position_ids]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            cursor = conn.cursor()
+            cursor.execute(f"DELETE FROM portfolio WHERE id IN ({placeholders})", ids)
+            return int(cursor.rowcount or 0)
+
+    @staticmethod
+    def validate_backup_bytes(db_bytes: bytes) -> tuple[bool, str]:
+        """Sprawdza, czy przesłane bajty są poprawną bazą SQLite portfela."""
+        if not db_bytes or len(db_bytes) < 100 or not db_bytes.startswith(b"SQLite format 3\x00"):
+            return False, "Plik nie jest poprawną bazą danych SQLite."
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = os.path.join(tmpdir, "check.db")
+                with open(tmp_path, "wb") as fh:
+                    fh.write(db_bytes)
+                with _sqlite_connection(tmp_path) as conn:
+                    cur = conn.cursor()
+                    cur.execute("PRAGMA integrity_check")
+                    row = cur.fetchone()
+                    if not row or str(row[0]).lower() != "ok":
+                        return False, "Baza danych jest uszkodzona (nie przeszła integrity_check)."
+                    cur.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='portfolio'"
+                    )
+                    if cur.fetchone() is None:
+                        return False, "Wskazana baza nie zawiera tabeli `portfolio`."
+        except Exception as exc:
+            return False, f"Nie udało się zweryfikować pliku kopii: {exc}"
+        return True, "OK"
+
+    def restore_from_bytes(self, db_bytes: bytes) -> tuple[bool, str]:
+        """Waliduje i przywraca bazę z kopii zapasowej (tworzy automatyczny plik .before_restore.bak)."""
+        ok, msg = self.validate_backup_bytes(db_bytes)
+        if not ok:
+            return False, msg
+        if os.path.exists(self.db_name):
+            bak_path = f"{self.db_name}.before_restore.bak"
+            shutil.copy2(self.db_name, bak_path)
+        with open(self.db_name, "wb") as fh:
+            fh.write(db_bytes)
+        self.create_table()
+        return True, "Baza portfela została przywrócona z kopii zapasowej."
 
     def mark_matured(self, position_id):
         """Oznacza pozycję (np. wykupione obligacje) jako archiwalną bez jej usuwania."""

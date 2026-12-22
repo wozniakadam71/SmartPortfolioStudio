@@ -124,20 +124,40 @@ def _read_xlsx_sheets_stdlib(file_bytes: bytes) -> dict[str, list[list]]:
 
 
 def read_xlsx_sheets(file_bytes: bytes) -> dict[str, list[list]]:
-    """Odczytuje wszystkie arkusze pliku .xlsx (preferuje openpyxl, fallback na stdlib)."""
+    """
+    Odczytuje wszystkie arkusze pliku .xlsx.
+    Używa `read_only=False` (raporty XTB często mają błędne `<dimension ref="A1"/>`,
+    przez co `openpyxl` w trybie `read_only=True` ucina każdy arkusz do 1 wiersza!).
+    """
+    openpyxl_sheets: dict[str, list[list]] | None = None
     try:
         import openpyxl
 
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=False)
         try:
-            return {
+            openpyxl_sheets = {
                 name: [list(row) for row in wb[name].iter_rows(values_only=True)]
                 for name in wb.sheetnames
             }
         finally:
             wb.close()
     except Exception:
-        return _read_xlsx_sheets_stdlib(file_bytes)
+        openpyxl_sheets = None
+
+    if openpyxl_sheets is not None:
+        max_rows = max((len(r) for r in openpyxl_sheets.values()), default=0)
+        if max_rows > 1:
+            return openpyxl_sheets
+        # Zabezpieczenie na wypadek innych anomalii w metadanych OOXML
+        try:
+            stdlib_sheets = _read_xlsx_sheets_stdlib(file_bytes)
+            op_total = sum(len(r) for r in openpyxl_sheets.values())
+            st_total = sum(len(r) for r in stdlib_sheets.values())
+            return stdlib_sheets if st_total > op_total else openpyxl_sheets
+        except Exception:
+            return openpyxl_sheets
+
+    return _read_xlsx_sheets_stdlib(file_bytes)
 
 
 def _parse_excel_datetime(val) -> datetime | None:
@@ -177,16 +197,95 @@ def _to_float(val) -> float | None:
         return None
 
 
-def _find_table_in_rows(rows: list[list], required_headers: set[str]) -> pd.DataFrame:
-    """Znajduje tabelę z wymaganymi nagłówkami w arkuszu i zwraca oczyszczony DataFrame."""
-    req = {h.lower() for h in required_headers}
+_OPEN_HEADER_GROUPS: list[set[str]] = [
+    {"symbol", "ticker", "instrument"},
+    {"type", "typ", "rodzaj"},
+    {"volume", "wolumen", "ilość", "ilosc", "quantity"},
+    {"open price", "cena otwarcia"},
+]
+
+_CLOSED_HEADER_GROUPS: list[set[str]] = [
+    {"symbol", "ticker", "instrument"},
+    {"type", "typ", "rodzaj"},
+    {"volume", "wolumen", "ilość", "ilosc", "quantity"},
+    {"open price", "cena otwarcia"},
+    {"close price", "cena zamknięcia", "cena zamkniecia"},
+]
+
+_CASH_HEADER_GROUPS: list[set[str]] = [
+    {"type", "typ", "rodzaj"},
+    {"time", "czas", "data"},
+    {"amount", "kwota"},
+]
+
+_SYMBOL_COLS = ("Symbol", "Ticker", "Instrument")
+_TYPE_COLS = ("Type", "Typ", "Rodzaj")
+_VOLUME_COLS = ("Volume", "Wolumen", "Ilość", "Ilosc", "Quantity")
+_OPEN_PRICE_COLS = ("Open price", "Cena otwarcia")
+_OPEN_TIME_COLS = (
+    "Open time (UTC)",
+    "Open time",
+    "Czas otwarcia (UTC)",
+    "Czas otwarcia",
+    "Data otwarcia",
+)
+_CLOSE_PRICE_COLS = ("Close price", "Cena zamknięcia", "Cena zamkniecia")
+_CLOSE_TIME_COLS = (
+    "Close time (UTC)",
+    "Close time",
+    "Czas zamknięcia (UTC)",
+    "Czas zamknięcia",
+    "Czas zamkniecia",
+    "Data zamknięcia",
+)
+_COMM_COLS = ("Commission", "Open Commission", "Close Commission", "Prowizja")
+_TIME_COLS = ("Time (UTC)", "Time", "Czas (UTC)", "Czas", "Data")
+_AMOUNT_COLS = ("Amount", "Kwota")
+
+
+def _is_buy_type(raw_type) -> bool:
+    op = str(raw_type or "").strip().upper()
+    return op in {"BUY", "KUP", "KUPNO"} or op.startswith("BUY") or op.startswith("KUP")
+
+
+def inspect_xlsx_structure(file_bytes: bytes) -> list[dict]:
+    """Zwraca bezpieczną diagnostykę arkuszy pliku .xlsx (bez prywatnych kwot)."""
+    sheets = read_xlsx_sheets(file_bytes)
+    info: list[dict] = []
+    for name, rows in sheets.items():
+        sample_headers: list[str] = []
+        for row in rows:
+            non_empty = [
+                str(c).strip()
+                for c in row
+                if c is not None and str(c).strip() and not isinstance(c, (int, float))
+            ]
+            # Pomijamy wiersze wyglądające na czyste dane/daty i bierzemy max 3 wiersze nagłówkowe
+            if len(non_empty) >= 2:
+                joined = " | ".join(non_empty[:10])
+                sample_headers.append(joined)
+                if len(sample_headers) >= 3:
+                    break
+        info.append(
+            {
+                "sheet": name,
+                "row_count": len(rows),
+                "sample_headers": sample_headers,
+            }
+        )
+    return info
+
+
+def _find_table_in_rows(rows: list[list], header_groups: list[set[str]]) -> pd.DataFrame:
+    """Znajduje tabelę z wymaganymi grupami aliasów nagłówków (PL/EN) w arkuszu."""
+    norm_groups = [{h.strip().lower() for h in grp} for grp in header_groups]
     header_idx = -1
     headers: list[str] = []
 
     for idx, row in enumerate(rows):
         norm = [str(c).strip() if c is not None else "" for c in row]
         lower_set = {c.lower() for c in norm if c}
-        if req.issubset(lower_set):
+        if all(lower_set & grp for grp in norm_groups):
             header_idx = idx
             headers = norm
             break
@@ -196,10 +295,11 @@ def _find_table_in_rows(rows: list[list], required_headers: set[str]) -> pd.Data
 
     data_rows = []
     for row in rows[header_idx + 1 :]:
-        if not row or all(c is None or str(c).strip() == "" for c in row):
-            break
-        first_cell = str(row[0]).strip().lower() if row[0] is not None else ""
-        if first_cell.startswith("total") or first_cell.startswith("razem"):
+        non_empty_vals = [str(c).strip() for c in row if c is not None and str(c).strip() != ""]
+        if not non_empty_vals:
+            continue
+        first_cell = non_empty_vals[0].lower()
+        if first_cell.startswith(("total", "razem", "suma", "profit/loss")):
             break
         padded = list(row) + [None] * max(0, len(headers) - len(row))
         data_rows.append(padded[: len(headers)])
@@ -224,135 +324,176 @@ def _get_col_value(row: pd.Series, candidates: tuple[str, ...]):
         key = cand.lower()
         if key in col_map:
             return row[col_map[key]]
+    # Fallback na nazwy kolumn ze strefą czasową w nawiasie, np. "Open time (CET)"
+    for cand in candidates:
+        prefix = cand.lower() + " ("
+        for col_lower, orig_name in col_map.items():
+            if col_lower.startswith(prefix):
+                return row[orig_name]
     return None
+
+
+def _parse_open_sheet(df_open: pd.DataFrame, sheet_name: str) -> list[dict]:
+    out: list[dict] = []
+    for _, row in df_open.iterrows():
+        if not _is_buy_type(_get_col_value(row, _TYPE_COLS)):
+            continue
+        ticker = normalize_xtb_ticker(_get_col_value(row, _SYMBOL_COLS))
+        qty = _to_float(_get_col_value(row, _VOLUME_COLS))
+        price = _to_float(_get_col_value(row, _OPEN_PRICE_COLS))
+        open_dt = _parse_excel_datetime(_get_col_value(row, _OPEN_TIME_COLS))
+        comm = abs(_to_float(_get_col_value(row, _COMM_COLS)) or 0.0)
+        if not ticker or not qty or qty <= 0 or price is None or price <= 0:
+            continue
+        out.append(
+            {
+                "ticker": ticker,
+                "tx_type": "BUY",
+                "quantity": qty,
+                "price": price,
+                "timestamp": open_dt.strftime("%Y-%m-%d %H:%M:%S") if open_dt else None,
+                "fee": comm,
+                "tax_withheld": 0.0,
+                "source_sheet": sheet_name,
+            }
+        )
+    return out
+
+
+def _parse_closed_sheet(df_closed: pd.DataFrame, sheet_name: str) -> list[dict]:
+    out: list[dict] = []
+    for _, row in df_closed.iterrows():
+        if not _is_buy_type(_get_col_value(row, _TYPE_COLS)):
+            continue
+        ticker = normalize_xtb_ticker(_get_col_value(row, _SYMBOL_COLS))
+        qty = _to_float(_get_col_value(row, _VOLUME_COLS))
+        open_price = _to_float(_get_col_value(row, _OPEN_PRICE_COLS))
+        close_price = _to_float(_get_col_value(row, _CLOSE_PRICE_COLS))
+        open_dt = _parse_excel_datetime(_get_col_value(row, _OPEN_TIME_COLS))
+        close_dt = _parse_excel_datetime(_get_col_value(row, _CLOSE_TIME_COLS))
+        comm = abs(_to_float(_get_col_value(row, _COMM_COLS)) or 0.0)
+        if not ticker or not qty or qty <= 0:
+            continue
+        if open_price is not None and open_price > 0:
+            out.append(
+                {
+                    "ticker": ticker,
+                    "tx_type": "BUY",
+                    "quantity": qty,
+                    "price": open_price,
+                    "timestamp": open_dt.strftime("%Y-%m-%d %H:%M:%S") if open_dt else None,
+                    "fee": 0.0,
+                    "tax_withheld": 0.0,
+                    "source_sheet": sheet_name,
+                }
+            )
+        if close_price is not None and close_price > 0:
+            out.append(
+                {
+                    "ticker": ticker,
+                    "tx_type": "SELL",
+                    "quantity": qty,
+                    "price": close_price,
+                    "timestamp": close_dt.strftime("%Y-%m-%d %H:%M:%S") if close_dt else None,
+                    "fee": comm,
+                    "tax_withheld": 0.0,
+                    "source_sheet": sheet_name,
+                }
+            )
+    return out
+
+
+def _parse_cash_sheet(df_cash: pd.DataFrame, sheet_name: str) -> list[dict]:
+    out: list[dict] = []
+    divs_map: list[dict] = []
+    wht_map: dict[tuple[str, str], float] = {}
+
+    for _, row in df_cash.iterrows():
+        op_type = str(_get_col_value(row, _TYPE_COLS) or "").strip().lower()
+        ticker = normalize_xtb_ticker(_get_col_value(row, _SYMBOL_COLS))
+        dt = _parse_excel_datetime(_get_col_value(row, _TIME_COLS))
+        amt = _to_float(_get_col_value(row, _AMOUNT_COLS))
+        if not ticker or dt is None or amt is None:
+            continue
+        day_key = dt.strftime("%Y-%m-%d")
+
+        if ("dividen" in op_type or "dywidend" in op_type) and amt > 0:
+            divs_map.append(
+                {
+                    "ticker": ticker,
+                    "tx_type": "DIVIDEND",
+                    "quantity": 1.0,
+                    "price": amt,
+                    "timestamp": dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    "day_key": day_key,
+                    "fee": 0.0,
+                    "tax_withheld": 0.0,
+                    "source_sheet": sheet_name,
+                }
+            )
+        elif "withholding tax" in op_type or "wht" in op_type or "podatek" in op_type:
+            key = (ticker, day_key)
+            wht_map[key] = wht_map.get(key, 0.0) + abs(amt)
+
+    for dv in divs_map:
+        key = (dv["ticker"], dv["day_key"])
+        if key in wht_map:
+            dv["tax_withheld"] = wht_map.pop(key)
+        dv.pop("day_key", None)
+        out.append(dv)
+    return out
 
 
 def parse_xtb_excel_bytes(file_bytes: bytes) -> list[dict]:
     """
-    Parsuje raport XTB `.xlsx` (OPEN POSITION, CLOSED POSITION HISTORY, CASH OPERATION HISTORY)
-    i zwraca znormalizowaną listę operacji (`BUY`, `SELL`, `DIVIDEND`).
+    Parsuje raport XTB `.xlsx` (PL i EN: OPEN POSITION / Otwarte pozycje,
+    CLOSED POSITION HISTORY / Historia zamkniętych pozycji, CASH OPERATION HISTORY / Operacje gotówkowe)
+    z fallbackiem wykrywania tabel po samych nagłówkach.
     """
     sheets = read_xlsx_sheets(file_bytes)
     results: list[dict] = []
+    matched_any_sheet = False
 
     for sheet_name, rows in sheets.items():
         sname = sheet_name.upper()
 
-        # 1. OTWARTE POZYCJE (BUY)
-        if "OPEN POSITION" in sname:
-            df_open = _find_table_in_rows(rows, {"symbol", "type", "volume", "open price"})
-            if df_open.empty:
-                df_open = _find_table_in_rows(rows, {"ticker", "type", "volume", "open price"})
-            for _, row in df_open.iterrows():
-                op_type = str(_get_col_value(row, ("Type",)) or "").strip().upper()
-                if op_type != "BUY":
-                    continue
-                ticker = normalize_xtb_ticker(_get_col_value(row, ("Symbol", "Ticker")))
-                qty = _to_float(_get_col_value(row, ("Volume",)))
-                price = _to_float(_get_col_value(row, ("Open price",)))
-                open_dt = _parse_excel_datetime(_get_col_value(row, ("Open time",)))
-                comm = abs(_to_float(_get_col_value(row, ("Commission",))) or 0.0)
-                if not ticker or not qty or qty <= 0 or price is None or price <= 0:
-                    continue
-                results.append(
-                    {
-                        "ticker": ticker,
-                        "tx_type": "BUY",
-                        "quantity": qty,
-                        "price": price,
-                        "timestamp": open_dt.strftime("%Y-%m-%d %H:%M:%S") if open_dt else None,
-                        "fee": comm,
-                        "tax_withheld": 0.0,
-                        "source_sheet": sheet_name,
-                    }
-                )
+        if "OPEN POSITION" in sname or "OTWARTE POZYCJ" in sname:
+            df_open = _find_table_in_rows(rows, _OPEN_HEADER_GROUPS)
+            if not df_open.empty:
+                matched_any_sheet = True
+                results.extend(_parse_open_sheet(df_open, sheet_name))
 
-        # 2. ZAMKNIĘTE POZYCJE (BUY + SELL)
-        elif "CLOSED POSITION" in sname:
-            df_closed = _find_table_in_rows(rows, {"symbol", "type", "volume", "open price", "close price"})
-            if df_closed.empty:
-                df_closed = _find_table_in_rows(rows, {"ticker", "type", "volume", "open price", "close price"})
-            for _, row in df_closed.iterrows():
-                op_type = str(_get_col_value(row, ("Type",)) or "").strip().upper()
-                if op_type != "BUY":
-                    continue
-                ticker = normalize_xtb_ticker(_get_col_value(row, ("Symbol", "Ticker")))
-                qty = _to_float(_get_col_value(row, ("Volume",)))
-                open_price = _to_float(_get_col_value(row, ("Open price",)))
-                close_price = _to_float(_get_col_value(row, ("Close price",)))
-                open_dt = _parse_excel_datetime(_get_col_value(row, ("Open time",)))
-                close_dt = _parse_excel_datetime(_get_col_value(row, ("Close time",)))
-                comm = abs(_to_float(_get_col_value(row, ("Commission",))) or 0.0)
-                if not ticker or not qty or qty <= 0:
-                    continue
-                if open_price is not None and open_price > 0:
-                    results.append(
-                        {
-                            "ticker": ticker,
-                            "tx_type": "BUY",
-                            "quantity": qty,
-                            "price": open_price,
-                            "timestamp": open_dt.strftime("%Y-%m-%d %H:%M:%S") if open_dt else None,
-                            "fee": 0.0,
-                            "tax_withheld": 0.0,
-                            "source_sheet": sheet_name,
-                        }
-                    )
-                if close_price is not None and close_price > 0:
-                    results.append(
-                        {
-                            "ticker": ticker,
-                            "tx_type": "SELL",
-                            "quantity": qty,
-                            "price": close_price,
-                            "timestamp": close_dt.strftime("%Y-%m-%d %H:%M:%S") if close_dt else None,
-                            "fee": comm,
-                            "tax_withheld": 0.0,
-                            "source_sheet": sheet_name,
-                        }
-                    )
+        elif "CLOSED POSITION" in sname or "ZAMKNIĘT" in sname or "ZAMKNIET" in sname:
+            df_closed = _find_table_in_rows(rows, _CLOSED_HEADER_GROUPS)
+            if not df_closed.empty:
+                matched_any_sheet = True
+                results.extend(_parse_closed_sheet(df_closed, sheet_name))
 
-        # 3. OPERACJE GOTÓWKOWE (DYWIDENDY + WHT)
-        elif "CASH OPERATION" in sname:
-            df_cash = _find_table_in_rows(rows, {"type", "time", "amount"})
-            if df_cash.empty:
+        elif (
+            "CASH OPERATION" in sname
+            or "OPERACJ" in sname
+            or "GOTÓWK" in sname
+            or "GOTOWK" in sname
+        ):
+            df_cash = _find_table_in_rows(rows, _CASH_HEADER_GROUPS)
+            if not df_cash.empty:
+                matched_any_sheet = True
+                results.extend(_parse_cash_sheet(df_cash, sheet_name))
+
+    # Fallback: rozpoznaj tabele po samych nagłówkach, jeśli nazwy arkuszy są nietypowe (np. Sheet1/Arkusz1)
+    if not matched_any_sheet:
+        for sheet_name, rows in sheets.items():
+            df_closed = _find_table_in_rows(rows, _CLOSED_HEADER_GROUPS)
+            if not df_closed.empty:
+                results.extend(_parse_closed_sheet(df_closed, sheet_name))
                 continue
-            divs_map: list[dict] = []
-            wht_map: dict[tuple[str, str], float] = {}
-
-            for _, row in df_cash.iterrows():
-                op_type = str(_get_col_value(row, ("Type",)) or "").strip().lower()
-                ticker = normalize_xtb_ticker(_get_col_value(row, ("Symbol", "Ticker")))
-                dt = _parse_excel_datetime(_get_col_value(row, ("Time",)))
-                amt = _to_float(_get_col_value(row, ("Amount",)))
-                if not ticker or dt is None or amt is None:
-                    continue
-                day_key = dt.strftime("%Y-%m-%d")
-
-                if "dividen" in op_type and amt > 0:
-                    divs_map.append(
-                        {
-                            "ticker": ticker,
-                            "tx_type": "DIVIDEND",
-                            "quantity": 1.0,
-                            "price": amt,
-                            "timestamp": dt.strftime("%Y-%m-%d %H:%M:%S"),
-                            "day_key": day_key,
-                            "fee": 0.0,
-                            "tax_withheld": 0.0,
-                            "source_sheet": sheet_name,
-                        }
-                    )
-                elif "withholding tax" in op_type or "wht" in op_type:
-                    key = (ticker, day_key)
-                    wht_map[key] = wht_map.get(key, 0.0) + abs(amt)
-
-            for dv in divs_map:
-                key = (dv["ticker"], dv["day_key"])
-                if key in wht_map:
-                    dv["tax_withheld"] = wht_map.pop(key)
-                dv.pop("day_key", None)
-                results.append(dv)
+            df_open = _find_table_in_rows(rows, _OPEN_HEADER_GROUPS)
+            if not df_open.empty:
+                results.extend(_parse_open_sheet(df_open, sheet_name))
+                continue
+            df_cash = _find_table_in_rows(rows, _CASH_HEADER_GROUPS)
+            if not df_cash.empty:
+                results.extend(_parse_cash_sheet(df_cash, sheet_name))
 
     return results
 
