@@ -32,8 +32,10 @@ Aplikacja webowa do analizy fundamentalnej i technicznej oraz kompleksowego zarz
 ## Instrukcja Uruchomienia
 
 ### Najszybszy sposób (Windows — 1 klik)
-Kliknij dwukrotnie plik **`start_app.bat`** w głównym folderze projektu (możesz też zrobić sobie skrót na Pulpicie).
+Kliknij dwukrotnie plik **`start_app.bat`** w głównym folderze projektu.
 Przy pierwszym uruchomieniu skrypt automatycznie utworzy środowisko `.venv`, zainstaluje wszystkie biblioteki z `requirements.txt` i uruchomi aplikację w przeglądarce.
+
+Jeśli chcesz mieć ładny **skrót z ikoną aplikacji na Pulpicie**, kliknij dwukrotnie **`utworz_skrot_na_pulpicie.bat`** — utworzy on skrót *Smart Portfolio Studio* z ikoną `assets/app_icon.ico`.
 
 ### Ręcznie (terminal — Windows / macOS / Linux)
 ```bash
